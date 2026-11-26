@@ -49,11 +49,34 @@ class Cs:
         rows = Cs._select("SHOW COLUMNS FROM news_spider")
         columns = {row[0] for row in rows}
         required = {"id", "title", "url", "is_valid_link", "record_id", "release_time",
-                    "dict_", "image_path_list", "video_path_list", "pdf_path", "info", "error_json"}
+                    "dict_", "image_path_list", "video_path_list", "pdf_path", "info", "error_json",
+                    "category_key"}
         missing = required - columns
         if missing:
-            raise RuntimeError("news_spider 缺少字段：" + "、".join(sorted(missing)))
+            raise RuntimeError("news_spider 缺少字段：" + "、".join(sorted(missing))
+                               + "；请先完成新疆大学分栏目去重的正式数据库迁移")
+        indexes = {}
+        for row in Cs._select("SHOW INDEX FROM news_spider"):
+            if not row[1]:
+                indexes.setdefault(row[2], []).append((row[3], row[4], row[7]))
+        all_unique_keys = [tuple(item[1] for item in sorted(items)) for items in indexes.values()]
+        unique_keys = [tuple(column for _, column, prefix in sorted(items))
+                       for items in indexes.values() if all(item[2] is None for item in items)]
+        if ("url",) in all_unique_keys:
+            raise RuntimeError("news_spider 仍存在网址全局唯一约束，请先完成分栏目去重迁移")
+        if ("url", "category_key") not in unique_keys and ("category_key", "url") not in unique_keys:
+            raise RuntimeError("news_spider 缺少栏目与完整网址的联合唯一约束")
         return True
+
+    @staticmethod
+    def _category_key(category):
+        """使用既有栏目短码区分重复引用，不改写原始新闻网址。"""
+        from ConfigManager import config_manager
+
+        config = config_manager.get_category_config(category)
+        if not config:
+            raise ValueError("新闻所属栏目未配置：" + str(category))
+        return config["slug"]
 
     @staticmethod
     def check_archive_ready():
@@ -129,6 +152,7 @@ class Cs:
         payload = json.loads(dict_) if isinstance(dict_, str) else dict_
         info_value = json.loads(info) if isinstance(info, str) else info
         published = payload.get("发布时间") or None
+        category_key = Cs._category_key(payload.get("所属栏目"))
         values = (
             title, url, is_valid_link, -1 if is_valid_link is not None else None,
             published, json.dumps(payload, ensure_ascii=False),
@@ -139,7 +163,8 @@ class Cs:
         )
         with database_connection() as connection:
             with connection.cursor() as cursor:
-                cursor.execute("SELECT id, is_valid_link FROM news_spider WHERE url = %s FOR UPDATE", (url,))
+                cursor.execute("SELECT id, is_valid_link FROM news_spider "
+                               "WHERE url = %s AND category_key = %s FOR UPDATE", (url, category_key))
                 existing = cursor.fetchone()
                 if existing and existing[1] is None:
                     return existing[0]
@@ -154,8 +179,8 @@ class Cs:
                 else:
                     cursor.execute(
                         "INSERT INTO news_spider (title, url, is_valid_link, record_id, release_time, "
-                        "dict_, image_path_list, video_path_list, pdf_path, info, error_json) "
-                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", values,
+                        "dict_, image_path_list, video_path_list, pdf_path, info, error_json, category_key) "
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", values + (category_key,),
                     )
                     record_id = cursor.lastrowid
             connection.commit()
@@ -163,16 +188,33 @@ class Cs:
 
     @staticmethod
     def check_url_exists(url, category=None):
+        """按栏目和原始网址核验成功记录，跨栏目引用分别归档。"""
+        return Cs.get_successful_record(url, category) is not None
+
+    @staticmethod
+    def get_successful_record(url, category):
+        """读取已成功入库记录的身份与实际发布时间，供本批归档范围核验。"""
+        if category is None:
+            raise ValueError("检查新闻是否已采集时必须指定所属栏目")
         row = Cs._select(
-            "SELECT dict_ FROM news_spider WHERE url = %s AND is_valid_link IS NULL", (url,), one=True,
+            "SELECT id, dict_, error_json FROM news_spider "
+            "WHERE url = %s AND category_key = %s AND is_valid_link IS NULL",
+            (url, Cs._category_key(category)), one=True,
         )
         if not row:
-            return False
-        if category:
-            payload = json.loads(row[0])
-            if payload.get("所属栏目") != category:
-                raise RuntimeError("同一新闻网址已归属其他栏目，需人工核对栏目归档关系")
-        return True
+            return None
+        news_id, content, error_json = row
+        if not isinstance(news_id, int) or isinstance(news_id, bool) or news_id <= 0:
+            raise RuntimeError("新闻采集记录的主键无效")
+        if error_json not in (None, 0):
+            raise RuntimeError("既有新闻记录存在正文解析错误，请先核对记录后重试")
+        payload = json.loads(content)
+        if not isinstance(payload, dict) or payload.get("所属栏目") != category:
+            raise RuntimeError("新闻栏目短码与归档内容不一致，请先核对既有记录")
+        if payload.get("网址") and payload["网址"] != url:
+            raise RuntimeError("新闻采集记录的网址与正文身份不一致")
+        return {"id": news_id, "url": url, "category": category,
+                "published_date": payload.get("发布时间")}
 
     @staticmethod
     def get_news_by_url(url):

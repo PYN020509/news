@@ -388,11 +388,15 @@ def test_runtime(manifest, artifact):
 
 def copy_release(source, target, manifest):
     """复制内部构建审计白名单；含私有配置的目录禁止额外生成源码 ZIP。"""
-    names = ["BUILD-MANIFEST.json", "README.md", "docker-compose.yml", "docker-compose.build.yml",
+    names = ["BUILD-MANIFEST.json", "README.md",
              "offline_image.py", "build_artifact.py", "dockerfile/news/Dockerfile",
              "dockerfile/news/.dockerignore", "dockerfile/news/requirements.txt",
              "dockerfile/news/news.env.example", "dockerfile/news/SHA256SUMS",
              "dockerfile/news/" + manifest["artifact_filename"]]
+    if "NETWORK-ACCESS.txt" in manifest["build_inputs"]:
+        names.append("NETWORK-ACCESS.txt")
+    if not manifest.get("deployment_configuration_required"):
+        names += ["docker-compose.yml", "docker-compose.build.yml"]
     if manifest.get("embedded_configuration"):
         names.append("dockerfile/news/news.json")
     if manifest.get("external_configuration"):

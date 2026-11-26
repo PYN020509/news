@@ -1,272 +1,129 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-微信公众号内容提取器
-基于batch_processor.py的微信公众号处理逻辑
-"""
+"""通过公众号原始正文提取真实发表日期和完整富文本。"""
 
+import logging
+import os
 import re
-import json
+from datetime import datetime
+from urllib.parse import urljoin, urlsplit
+from zoneinfo import ZoneInfo
+
 import requests
 from lxml import etree
-from urllib.parse import urljoin
-import logging
-from datetime import datetime
-import time
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+
+logger = logging.getLogger(__name__)
+
 
 class WeChatContentExtractor:
-    """微信公众号内容提取器"""
-    
-    def __init__(self):
+    """复用 HTTP 连接；验证页、失效文章和缺失日期均明确失败。"""
+
+    def __init__(self, session=None):
+        self.session = session or requests.Session()
+        if session is None:
+            self.session.verify = os.getenv("NEWS_VERIFY_TLS", "true").lower() not in ("false", "0", "no")
+            adapter = HTTPAdapter(max_retries=Retry(
+                total=3, backoff_factor=1, status_forcelist=[429, 500, 502, 503, 504],
+                allowed_methods=["GET"],
+            ))
+            self.session.mount("https://", adapter)
         self.headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8',
-            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-            'Accept-Encoding': 'gzip, deflate, br',
-            'Connection': 'keep-alive',
-            'Upgrade-Insecure-Requests': '1',
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,*/*",
+            "Accept-Language": "zh-CN,zh;q=0.9",
         }
-        
-        # 微信公众号特定的xpath配置
-        self.wechat_xpaths = {
-            'title': [
-                '//h1[@id="activity-name"]//text()',
-                '//h1[@class="rich_media_title"]//text()',
-                '//h2[@class="rich_media_title"]//text()',
-                '//*[@id="activity-name"]/text()',
-                '//title/text()'
-            ],
-            'date': [
-                '//*[@id="publish_time"]/text()',
-                '//em[@id="publish_time"]/text()',
-                '//span[@class="rich_media_meta_text"]/text()',
-                '//*[contains(@class, "publish_time")]/text()',
-                '//*[contains(@class, "time")]/text()'
-            ],
-            'author': [
-                '//*[@id="js_name"]/text()',
-                '//a[@id="js_name"]/text()',
-                '//*[contains(@class, "rich_media_meta_nickname")]/text()',
-                '//*[contains(@class, "account_nickname")]/text()'
-            ],
-            'content': [
-                '//*[@id="js_content"]//p//text()',
-                '//*[@id="js_content"]//div//text()',
-                '//*[@id="js_content"]//span//text()',
-                '//div[@class="rich_media_content"]//p//text()',
-                '//div[@class="rich_media_content"]//div//text()'
-            ],
-            'images': [
-                '//*[@id="js_content"]//img/@data-src',
-                '//*[@id="js_content"]//img/@src',
-                '//div[@class="rich_media_content"]//img/@data-src',
-                '//div[@class="rich_media_content"]//img/@src'
-            ]
-        }
-    
-    def is_wechat_url(self, url: str) -> bool:
-        """判断是否为微信公众号URL"""
-        return 'mp.weixin.qq.com' in url
 
-    def extract_content(self, url: str) -> dict:
-        """
-        提取微信公众号内容
-        :param url: 微信公众号文章URL
-        :return: 提取的内容字典
-        """
+    @staticmethod
+    def is_wechat_url(url):
+        """按精确主机及文章路径识别公众号，拒绝伪造域名。"""
+        parsed = urlsplit(url)
+        return (parsed.scheme in ("http", "https") and parsed.hostname == "mp.weixin.qq.com"
+                and parsed.port in (None, 80, 443) and not parsed.username and not parsed.password
+                and (parsed.path == "/s" or parsed.path.startswith("/s/")))
+
+    @staticmethod
+    def _publication_date(html, raw_html):
+        """优先使用微信发表时间戳，再读取可核验的完整日期。"""
+        timestamps = re.findall(r"\b(?:var\s+)?ct\s*[:=]\s*['\"]?(\d{10})\b", raw_html)
+        if timestamps:
+            values = {datetime.fromtimestamp(int(value), ZoneInfo("Asia/Shanghai")).date()
+                      for value in timestamps}
+            if len(values) != 1:
+                raise ValueError("公众号发表时间戳存在冲突")
+            return values.pop().isoformat()
+        candidates = html.xpath('//*[@id="publish_time"]//text()')
+        candidates += html.xpath('//meta[@property="article:published_time"]/@content')
+        candidates += re.findall(r"\b(?:var\s+)?publish_time\s*[:=]\s*['\"]([^'\"]+)['\"]", raw_html)
+        for value in candidates:
+            match = re.search(r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})", value)
+            if match:
+                return datetime(*(int(part) for part in match.groups())).date().isoformat()
+        raise ValueError("公众号缺少真实发表日期，不能用采集日期或列表上架日期代替")
+
+    @classmethod
+    def parse_content(cls, raw_html, url):
+        """保留完整正文结构与懒加载属性，交由统一归档入口落盘。"""
+        html = etree.HTML(raw_html)
+        if html is None:
+            raise ValueError("公众号未返回有效 HTML")
+        bodies = html.xpath('//*[@id="js_content"]')
+        if len(bodies) != 1:
+            message = "".join(html.itertext())
+            if any(value in message for value in ("环境异常", "完成验证", "访问过于频繁", "去验证")):
+                raise ValueError("微信返回访问验证页，请在服务器网络及合法会话可用后重试")
+            raise ValueError("公众号正文不可用，可能已删除、失效或受访问限制")
+        title_nodes = html.xpath('//*[@id="activity-name"]')
+        if len(title_nodes) != 1:
+            title_nodes = html.xpath('//*[contains(concat(" ",normalize-space(@class)," ")," rich_media_title ")]')
+        title = "".join(title_nodes[0].itertext()).strip() if len(title_nodes) == 1 else ""
+        if not title:
+            raise ValueError("公众号缺少唯一文章标题")
+        author = "".join(html.xpath('//*[@id="js_name"]//text()')).strip()
+        body = bodies[0]
+        images = []
+        for node in body.xpath(".//img"):
+            value = node.get("data-src") or node.get("data-original") or node.get("src")
+            if value:
+                images.append(urljoin(url, value))
+        return {
+            "url": url, "title": title, "date": cls._publication_date(html, raw_html),
+            "author": author, "source": author or "微信公众号", "source_kind": "wechat",
+            "content": [part.strip() for part in body.itertext() if part.strip()],
+            "content_html": etree.tostring(body, encoding="unicode", method="html"),
+            "images": list(dict.fromkeys(images)), "raw_html": raw_html,
+        }
+
+    def extract_content(self, url):
+        """只请求合法公众号文章，禁止跟随跳转到验证或其他站点。"""
         if not self.is_wechat_url(url):
-            return {'error': '不是微信公众号URL'}
-
+            return {"error": "不是允许的微信公众号文章地址", "url": url}
         try:
-            # 发送请求
-            response = requests.get(url, headers=self.headers, timeout=30, verify=False)
-            response.raise_for_status()
-            response.encoding = 'utf-8'
+            response = self.session.get(url, headers=self.headers, timeout=(10, 60), allow_redirects=False)
+            try:
+                if 300 <= response.status_code < 400:
+                    target = urljoin(url, response.headers.get("Location", ""))
+                    raise ValueError("公众号发生重定向，文章可能需要访问验证" if not self.is_wechat_url(target)
+                                     else "公众号文章地址已重定向，请核对原始链接后重试")
+                response.raise_for_status()
+                return self.parse_content(response.content.decode("utf-8-sig"), url)
+            finally:
+                response.close()
+        except (requests.RequestException, UnicodeError, ValueError) as exc:
+            logger.warning("公众号内容读取失败：%s", exc)
+            return {"error": str(exc), "url": url}
 
-            # 解析HTML
-            html = etree.HTML(response.text)
-
-            # 提取各项内容
-            result = {
-                'url': url,
-                'title': self._extract_title(html),
-                'date': self._extract_date(html),
-                'author': self._extract_author(html),
-                'content': self._extract_content_text(html),
-                'images': self._extract_images(html, url),
-                'raw_html': response.text,
-                'extraction_time': datetime.now().isoformat()
-            }
-
-            return result
-
-        except Exception as e:
-            logging.error(f"微信公众号内容提取失败 {url}: {str(e)}")
-            return {'error': str(e), 'url': url}
-    
-    def _extract_title(self, html) -> str:
-        """提取标题"""
-        for xpath in self.wechat_xpaths['title']:
-            try:
-                titles = html.xpath(xpath)
-                if titles:
-                    title = ''.join(titles).strip()
-                    if title:
-                        return title
-            except:
-                continue
-        return ""
-    
-    def _extract_date(self, html) -> str:
-        """提取发布时间"""
-        for xpath in self.wechat_xpaths['date']:
-            try:
-                dates = html.xpath(xpath)
-                if dates:
-                    date_text = ''.join(dates).strip()
-                    if date_text:
-                        # 清理日期文本
-                        date_text = re.sub(r'[^\d\-\s:年月日]', '', date_text)
-                        return date_text
-            except:
-                continue
-        return ""
-    
-    def _extract_author(self, html) -> str:
-        """提取作者/公众号名称"""
-        for xpath in self.wechat_xpaths['author']:
-            try:
-                authors = html.xpath(xpath)
-                if authors:
-                    author = ''.join(authors).strip()
-                    if author:
-                        return author
-            except:
-                continue
-        return ""
-    
-    def _extract_content_text(self, html) -> list:
-        """提取正文内容"""
-        content_list = []
-        
-        for xpath in self.wechat_xpaths['content']:
-            try:
-                texts = html.xpath(xpath)
-                if texts:
-                    # 清理和过滤文本
-                    cleaned_texts = []
-                    for text in texts:
-                        text = text.strip()
-                        if text and len(text) > 1:  # 过滤掉空白和单字符
-                            # 过滤掉一些无用的文本
-                            if not any(skip in text for skip in ['微信号', '功能介绍', '收录于话题', '阅读原文']):
-                                cleaned_texts.append(text)
-                    
-                    if cleaned_texts:
-                        content_list.extend(cleaned_texts)
-                        break  # 找到内容就停止
-            except:
-                continue
-        
-        return content_list
-    
-    def _extract_images(self, html, base_url: str) -> list:
-        """提取图片URL"""
-        image_urls = []
-        
-        for xpath in self.wechat_xpaths['images']:
-            try:
-                urls = html.xpath(xpath)
-                if urls:
-                    for url in urls:
-                        if url and url.startswith('http'):
-                            # 微信图片URL通常需要特殊处理
-                            if 'mmbiz.qpic.cn' in url or 'mmbiz.qlogo.cn' in url:
-                                image_urls.append(url)
-                            elif url.startswith('//'):
-                                image_urls.append('https:' + url)
-                            else:
-                                image_urls.append(url)
-            except:
-                continue
-        
-        # 去重
-        return list(set(image_urls))
-    
-    def extract_batch(self, urls: list) -> list:
-        """
-        批量提取微信公众号内容
-        :param urls: URL列表
-        :return: 提取结果列表
-        """
-        results = []
-        
-        for i, url in enumerate(urls, 1):
-            print(f"提取进度: {i}/{len(urls)} - {url}")
-            
-            result = self.extract_content(url)
-            results.append(result)
-            
-            # 添加延迟避免被限制
-            if i < len(urls):
-                time.sleep(2)
-        
-        return results
-    
-    def format_for_database(self, extracted_data: dict, category: str = "微信公众号") -> dict:
-        """
-        将提取的数据格式化为数据库存储格式
-        :param extracted_data: 提取的原始数据
-        :param category: 分类名称
-        :return: 格式化后的数据
-        """
-        if 'error' in extracted_data:
-            return {
-                'error': extracted_data['error'],
-                'url': extracted_data.get('url', '')
-            }
-        
-        # 格式化为与现有系统兼容的格式
-        formatted_data = {
-            "网站名称": "微信公众号",
-            "网站域名": "https://mp.weixin.qq.com",  # 微信公众号域名
-            "网址": extracted_data['url'],  # 完整URL
-            "所属栏目": category,
-            "标题": extracted_data['title'],
-            "发布时间": extracted_data['date'],
-            "来源": "微信公众号",
-            "作者": extracted_data['author'],
-            "审核": "",
-            "具体新闻内容": extracted_data['content'],
-            "采集人": "档案馆"
+    def format_for_database(self, extracted_data, category="微信公众号"):
+        """兼容既有调用方；分类号由实际栏目配置提供。"""
+        if "error" in extracted_data:
+            return {"error": extracted_data["error"], "url": extracted_data.get("url", "")}
+        return {
+            "网站名称": "微信公众号", "网站域名": "https://mp.weixin.qq.com",
+            "网址": extracted_data["url"], "所属栏目": category,
+            "标题": extracted_data["title"], "发布时间": extracted_data["date"],
+            "来源": extracted_data["source"], "作者": extracted_data["author"],
+            "具体新闻内容": extracted_data["content"], "采集人": "档案馆",
         }
-
-        return formatted_data
-
-# 使用示例
-def test_wechat_extractor():
-    """测试微信公众号提取器"""
-    extractor = WeChatContentExtractor()
-    
-    # 测试URL（需要替换为实际的微信公众号文章URL）
-    test_url = "https://mp.weixin.qq.com/s/example"
-    
-    print("开始测试微信公众号内容提取...")
-    result = extractor.extract_content(test_url)
-    
-    if 'error' in result:
-        print(f"提取失败: {result['error']}")
-    else:
-        print(f"标题: {result['title']}")
-        print(f"作者: {result['author']}")
-        print(f"发布时间: {result['date']}")
-        print(f"内容段落数: {len(result['content'])}")
-        print(f"图片数量: {len(result['images'])}")
-        
-        # 格式化为数据库格式
-        formatted = extractor.format_for_database(result)
-        print("\n格式化后的数据:")
-        print(json.dumps(formatted, ensure_ascii=False, indent=2))
-
-if __name__ == "__main__":
-    test_wechat_extractor()

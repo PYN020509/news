@@ -28,7 +28,7 @@ def state_identity():
         "database_host": os.environ.get("NEWS_DB_HOST"),
         "database_port": os.environ.get("NEWS_DB_PORT", "3306"),
         "database_name": os.environ.get("NEWS_DB_NAME"),
-        "site": os.environ.get("NEWS_SITE_ID", "xafa"),
+        "site": os.environ.get("NEWS_SITE_ID", "xju"),
         "categories": config_manager.categories_config,
     }
     return hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
@@ -83,16 +83,16 @@ def collection_locks(directory):
 
 def collect(mode, year=None, dry_run=False, stop_event=None):
     """复用既有采集器执行全量或固定年度任务，不在服务中决定执行时间。"""
-    if mode not in ("all", "previous_year"):
-        raise ValueError("采集参数只允许 all 或 previous_year")
-    if mode == "previous_year":
-        year = year if year is not None else datetime.now(SHANGHAI).year - 1
-        if not isinstance(year, int) or isinstance(year, bool) or not 1900 <= year < datetime.now(SHANGHAI).year:
-            raise ValueError("采集年度必须是已经结束的一九〇〇年及以后的自然年")
-    elif year is not None:
-        raise ValueError("全量采集不得指定年度")
     collector = None
     try:
+        if mode not in ("all", "previous_year"):
+            raise ValueError("采集参数只允许 all 或 previous_year")
+        if mode == "previous_year":
+            year = year if year is not None else datetime.now(SHANGHAI).year - 1
+            if not isinstance(year, int) or isinstance(year, bool) or not 1900 <= year < datetime.now(SHANGHAI).year:
+                raise ValueError("采集年度必须是已经结束的一九〇〇年及以后的自然年")
+        elif year is not None:
+            raise ValueError("全量采集不得指定年度")
         if not dry_run:
             from SqlClient import Cs
             Cs.check_schema()
@@ -103,7 +103,12 @@ def collect(mode, year=None, dry_run=False, stop_event=None):
         return collector.collect_news()
     except Exception as exc:
         logger.exception("采集失败：%s %s", mode, year)
-        return {"success": False, "errors": [{"reason": str(exc)}]}
+        report = collector.summary if collector is not None and isinstance(collector.summary, dict) else {
+            "article_records": [], "article_urls": [], "errors": [],
+        }
+        report["success"] = False
+        report.setdefault("errors", []).append({"reason": str(exc)})
+        return report
     finally:
         if collector is not None:
             collector.close()
@@ -115,7 +120,7 @@ def collect_year(year, dry_run=False, stop_event=None):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="西安美术学院新闻网归档采集服务")
+    parser = argparse.ArgumentParser(description="新疆大学新闻中心归档采集服务")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true", help="采集后退出，未指定年度时默认采集上一年")
     mode.add_argument("--dry-run", action="store_true", help="只读遍历列表统计，不下载正文、不入库")

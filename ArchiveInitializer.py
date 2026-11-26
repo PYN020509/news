@@ -14,8 +14,8 @@ import requests
 from ConfigManager import config_manager
 
 
-ACCESS_TEMPLATE_NAME = "xafa_西安美术学院新闻网"
-ARCHIVE_DESCRIPTION = "西安美术学院新闻网西美要闻（xmyw）栏目文章归档"
+ACCESS_TEMPLATE_NAME = "xju_新疆大学新闻中心"
+ARCHIVE_DESCRIPTION = "新疆大学新大头条、校园经纬、通知公告、媒体新大、印象新大五栏目文章归档"
 
 
 class ArchiveInitializationError(RuntimeError):

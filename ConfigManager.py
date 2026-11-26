@@ -5,6 +5,52 @@ import re
 from typing import Any, Dict, List, Optional
 
 
+# 仅允许五个栏目真实出现的外部文章来源，其他域名必须先核实再配置。
+EXTERNAL_ARTICLE_HOSTS = (
+    "apicnrapp.cnr.cn",
+    "app.gmdaily.cn",
+    "app.people.cn",
+    "app2.gmdaily.cn",
+    "baijiahao.baidu.com",
+    "caijing.chinadaily.com.cn",
+    "difang.gmw.cn",
+    "dxs.moe.gov.cn",
+    "edu.cctv.com",
+    "education.news.cn",
+    "epaper.cnwomen.com.cn",
+    "h.xinhuaxmt.com",
+    "m.baidu.com",
+    "m.chinanews.com",
+    "m.thepaper.cn",
+    "m.yangshipin.cn",
+    "mk.haiwainet.cn",
+    "newapp.jyb.cn",
+    "paper.jyb.cn",
+    "s.cyol.com",
+    "share.gmw.cn",
+    "site.szplus.com",
+    "slstnews.xjtvs.com.cn",
+    "sz.xju.edu.cn",
+    "tnews.xjmty.com",
+    "vip.people.com.cn",
+    "wap.peopleapp.com",
+    "world.people.com.cn",
+    "www.asianewsphoto.com",
+    "www.chinanews.com.cn",
+    "www.cssn.cn",
+    "www.news.cn",
+    "www.peopleapp.com",
+    "www.spp.gov.cn",
+    "www.ts.cn",
+    "www.xj.chinanews.com.cn",
+    "www.xj.xinhuanet.com",
+    "xj.news.cn",
+    "xj.people.com.cn",
+    "xjrb.ts.cn",
+    "xm-app.xjmty.com",
+)
+
+
 def load_image_configuration(file_path=None, environment=None):
     """先读取镜像专用配置；进程环境优先，禁止插值和回显现场值。"""
     target = os.environ if environment is None else environment
@@ -88,28 +134,45 @@ def load_image_configuration(file_path=None, environment=None):
 
 
 class ConfigManager:
-    """西安美术学院西美要闻栏目的配置及兼容访问器。"""
+    """新疆大学新闻中心五个栏目的配置及兼容访问器。"""
 
     def __init__(self):
-        base_domain = "https://new.xafa.edu.cn"
-        self.categories_config = {
-            "西美要闻": {
-                "slug": "xmyw", "site_name": "西安美术学院新闻网",
-                "base_url": f"{base_domain}/xmyw.htm",
-                "page_url_template": f"{base_domain}/xmyw/{{index}}.htm",
-                "list_xpath": "//ul[contains(concat(' ',normalize-space(@class),' '),' tw-list ')]/li/a",
+        base_domain = "https://www.xju.edu.cn"
+        categories = (
+            ("新大头条", "xdtt", "WY11", "01", "1027"),
+            ("校园经纬", "xyjw", "WY12", "02", "1028"),
+            ("通知公告", "tzgg", "WY13", "03", "1030"),
+            ("媒体新大", "mtxd", "WY14", "04", "1031"),
+            ("印象新大", "yxxd", "WY15", "05", "1096"),
+        )
+        self.categories_config = {}
+        for name, slug, classification, category_code, detail_channel in categories:
+            impression = slug == "yxxd"
+            list_class = "list_box_media3" if impression else "nynlist"
+            self.categories_config[name] = {
+                "slug": slug,
+                "site_name": "新疆大学",
+                "base_url": f"{base_domain}/xwzx/{slug}.htm",
+                "page_url_template": f"{base_domain}/xwzx/{slug}/{{index}}.htm",
+                "list_xpath": f"//ul[contains(concat(' ',normalize-space(@class),' '),' {list_class} ')]/li/a",
+                "list_title_xpath": ".//h4//text() | .//h5//text()",
+                "list_date_xpath": "../div[contains(concat(' ',normalize-space(@class),' '),' time ')]",
+                "list_date_optional": impression,
                 "pagination_xpath": "//div[contains(concat(' ',normalize-space(@class),' '),' pb_sys_common ')]",
-                "title_xpath": "//div[contains(concat(' ',normalize-space(@class),' '),' art-tit ')]/h3",
-                "metadata_xpath": "//div[contains(concat(' ',normalize-space(@class),' '),' art-tit ')]/p/span",
+                "title_xpath": "//div[contains(concat(' ',normalize-space(@class),' '),' arc-tit ')]/h1",
+                "metadata_xpath": "//div[contains(concat(' ',normalize-space(@class),' '),' arc-info ')]/span",
                 "content_xpath": ["//div[contains(concat(' ',normalize-space(@class),' '),' v_news_content ')]"],
-                "date_field": "release_time", "classification": "WY11", "category_code": "01",
-            },
-        }
-        for config in self.categories_config.values():
-            config.update({
-                "base_domain": base_domain, "items_per_page": 5, "is_active": True,
-                "valid_url_patterns": [f"{base_domain}/info/1011/"], "special_handling": {},
-            })
+                "date_field": "release_time",
+                "classification": classification,
+                "category_code": category_code,
+                "base_domain": base_domain,
+                "items_per_page": 6 if impression else 10,
+                "is_active": True,
+                "valid_url_patterns": [f"{base_domain}/info/{detail_channel}/"],
+                "detail_path_pattern": rf"/info/{detail_channel}/\d+\.htm",
+                "external_hosts": EXTERNAL_ARTICLE_HOSTS,
+                "special_handling": {},
+            }
 
     def get_active_categories(self) -> Dict[str, Any]:
         """获取启用栏目的列表页面地址。"""

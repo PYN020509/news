@@ -3,7 +3,7 @@ import os
 import re
 import time
 from datetime import date
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import requests
 from lxml import etree
@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 class NewsCollector:
-    """遍历西美要闻的静态列表，按发布时间采集新闻。"""
+    """遍历新疆大学新闻中心列表，按发布时间采集站内和微信文章。"""
 
     def __init__(self, start_date=None, end_date=None, dry_run=False, stop_event=None):
         self.start_date = self._parse_date(start_date) if start_date is not None else None
@@ -37,12 +37,14 @@ class NewsCollector:
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
         self.session.headers.update({
-            "User-Agent": "XAFA-ArchiveCollector/1.0", "Accept": "text/html,application/xhtml+xml",
-            "Referer": "https://new.xafa.edu.cn/xmyw.htm",
+            "User-Agent": "XJU-ArchiveCollector/1.0", "Accept": "text/html,application/xhtml+xml",
+            "Referer": "https://www.xju.edu.cn/xwzx/xdtt.htm",
         })
         self.base_urls = config_manager.get_active_categories()
         self.discovered_articles = []
         self._seen = set()
+        self._reported_records = {}
+        self._reported_urls = set()
         self.summary = None
         self._stopped_reason = None
 
@@ -60,19 +62,23 @@ class NewsCollector:
         """返回可供调用方判断是否完成的统计，失败不会标记为成功。"""
         self.discovered_articles = []
         self._seen = set()
+        self._reported_records = {}
+        self._reported_urls = set()
         self._stopped_reason = None
         self.summary = {
             "start_date": self.start_date.isoformat() if self.start_date is not None else None,
             "end_date": self.end_date.isoformat() if self.end_date is not None else None,
             "dry_run": self.dry_run, "success": False, "matched": 0, "collected": 0,
             "existing": 0, "skipped": 0, "failed": 0, "page_failures": 0,
-            "categories": {}, "errors": [], "skipped_links": [],
+            "date_pending": 0, "categories": {}, "errors": [], "skipped_links": [],
+            "article_records": [], "article_urls": [],
         }
         for category in self.base_urls:
             stats = {
                 "pages_expected": 0, "pages_processed": 0, "total_reported": 0, "listed": 0,
                 "matched": 0, "collected": 0, "existing": 0, "duplicates": 0,
                 "outside_range": 0, "skipped": 0, "failed": 0, "page_failures": 0,
+                "date_pending": 0,
             }
             self.summary["categories"][category] = stats
             try:
@@ -93,7 +99,7 @@ class NewsCollector:
                 and stats["listed"] == stats["total_reported"]
             )
             logger.info("栏目统计：%s %s", category, stats)
-        for name in ("matched", "collected", "existing", "skipped", "failed", "page_failures"):
+        for name in ("matched", "collected", "existing", "skipped", "failed", "page_failures", "date_pending"):
             self.summary[name] = sum(stats[name] for stats in self.summary["categories"].values())
         self.summary["success"] = all(stats["complete"] for stats in self.summary["categories"].values())
         return self.summary
@@ -134,17 +140,19 @@ class NewsCollector:
         if len(pagination) != 1:
             raise ValueError("列表缺少唯一分页栏")
         total_text = "".join(pagination[0].xpath(".//span[@class='p_t']//text()"))
-        match = re.fullmatch(r"\s*共\s*(\d+)\s*条\s*", total_text)
-        if not match:
+        match = re.fullmatch(r"\s*共\s*(\d+)\s*条\s*", total_text) if total_text else None
+        if total_text and not match:
             raise ValueError("列表总条数格式不正确")
-        total = int(match.group(1))
+        total = int(match.group(1)) if match else None
         page_size = config["items_per_page"]
-        pages = max((total + page_size - 1) // page_size, 1)
         current = "".join(pagination[0].xpath(".//span[@class='p_no_d']//text()")).strip()
+        page_labels = pagination[0].xpath(".//span[@class='p_no']/a/text()") + [current]
+        if any(not value.strip().isdigit() for value in page_labels):
+            raise ValueError("列表页码格式不正确")
+        pages = max(map(int, page_labels))
         if current != str(page) or not 1 <= page <= pages:
             raise ValueError(f"请求第 {page} 页却返回第 {current or '未知'} 页")
-        page_labels = pagination[0].xpath(".//span[@class='p_no']/a/text()") + [current]
-        if any(not value.strip().isdigit() for value in page_labels) or max(map(int, page_labels)) != pages:
+        if total is not None and max((total + page_size - 1) // page_size, 1) != pages:
             raise ValueError("列表显示的总页数与总条数不一致")
         next_links = pagination[0].xpath(".//span[contains(concat(' ',normalize-space(@class),' '),' p_next ')]/a/@href")
         if page < pages:
@@ -156,15 +164,19 @@ class NewsCollector:
         items = []
         for anchor in html.xpath(config["list_xpath"]):
             href = anchor.get("href") or ""
-            title = (anchor.get("title") or "".join(anchor.xpath(".//h3//text()"))).strip()
-            year_month = "".join(anchor.xpath(".//div[@class='date']/span/text()")).strip()
-            day = "".join(anchor.xpath(".//div[@class='date']/p/text()")).strip()
-            match = re.fullmatch(r"(\d{4})\.(\d{1,2})\.(\d{1,2})", year_month + "." + day)
-            if not href.strip() or not title or not match:
+            title = (anchor.get("title") or "".join(anchor.xpath(config["list_title_xpath"]))).strip()
+            date_nodes = anchor.xpath(config["list_date_xpath"])
+            published = None
+            if date_nodes:
+                year_month = "".join(date_nodes[0].xpath("./text()")).strip()
+                day = "".join(date_nodes[0].xpath("./span/text()")).strip()
+                match = re.fullmatch(r"(\d{4})/(\d{1,2})/(\d{1,2})", year_month + "/" + day)
+                if match:
+                    published = date(*(int(value) for value in match.groups()))
+            if not href.strip() or not title or (published is None and not config.get("list_date_optional")):
                 raise ValueError("新闻卡片缺少链接、标题或发布日期")
-            published = date(*(int(value) for value in match.groups()))
             items.append({"url": urljoin(url, href.strip()), "title": title,
-                          config["date_field"]: published.isoformat()})
+                          config["date_field"]: published.isoformat() if published else None})
         return {"totalRow": total, "totalPage": pages, "pageNumber": page,
                 "pageSize": page_size, "list": items}
 
@@ -172,7 +184,14 @@ class NewsCollector:
         config = config_manager.get_category_config(category)
         first_page = self._request_page(config, 1)
         stats["pages_expected"] = max(first_page["totalPage"], 1)
-        stats["total_reported"] = first_page["totalRow"]
+        # 该站分页不显示总条数，读取尾页以核实实际数量，避免将末页误判为满页。
+        last_page = (first_page if stats["pages_expected"] == 1 else
+                     self._request_page(config, stats["pages_expected"], stats["pages_expected"]))
+        if last_page["totalPage"] != stats["pages_expected"] or not 0 < len(last_page["list"]) <= config["items_per_page"]:
+            raise ValueError("列表尾页数量或总页数不正确")
+        stats["total_reported"] = (stats["pages_expected"] - 1) * config["items_per_page"] + len(last_page["list"])
+        if first_page["totalRow"] is not None and first_page["totalRow"] != stats["total_reported"]:
+            raise ValueError("列表总条数与实际尾页数量不一致")
         logger.info("开始采集 %s，共 %s 页、%s 条，日期 %s 至 %s",
                     category, stats["pages_expected"], stats["total_reported"],
                     self.start_date, self.end_date)
@@ -180,10 +199,12 @@ class NewsCollector:
         for page in range(1, stats["pages_expected"] + 1):
             try:
                 self._check_running()
-                data = first_page if page == 1 else self._request_page(config, page, stats["pages_expected"])
-                if data["totalRow"] != stats["total_reported"] or max(data["totalPage"], 1) != stats["pages_expected"]:
+                data = (first_page if page == 1 else last_page if page == stats["pages_expected"] else
+                        self._request_page(config, page, stats["pages_expected"]))
+                if ((data["totalRow"] is not None and data["totalRow"] != stats["total_reported"])
+                        or max(data["totalPage"], 1) != stats["pages_expected"]):
                     raise ValueError("采集期间列表总数发生变化，请重新运行以保证完整性")
-                expected_count = min(data["pageSize"], max(data["totalRow"] - (page - 1) * data["pageSize"], 0))
+                expected_count = min(data["pageSize"], max(stats["total_reported"] - (page - 1) * data["pageSize"], 0))
                 if len(data["list"]) != expected_count:
                     raise ValueError(f"第 {page} 页应有 {expected_count} 条，实际 {len(data['list'])} 条")
                 stats["pages_processed"] += 1
@@ -193,7 +214,7 @@ class NewsCollector:
                 for item in data["list"]:
                     self._process_news_item(item, category, config, stats)
                 if page == 1 or page % 20 == 0 or page == stats["pages_expected"]:
-                    logger.info("列表进度：%s %s/%s 页，范围内站内新闻 %s 条", category, page,
+                    logger.info("列表进度：%s %s/%s 页，匹配文章 %s 条", category, page,
                                 stats["pages_expected"], stats["matched"])
             except InterruptedError:
                 raise
@@ -217,57 +238,62 @@ class NewsCollector:
             if not isinstance(item, dict):
                 raise ValueError("文章列表项必须是对象")
             url = str(item.get("url") or "").strip()
-            parsed = urlsplit(url)
-            external = (parsed.scheme in ("http", "https") and parsed.hostname
-                        and parsed.hostname != urlsplit(config["base_domain"]).hostname)
-            if not external:
-                url = self._resolve_link(url, category)
-            if not external and not re.fullmatch(r"/info/1011/\d+\.htm", urlsplit(url).path):
-                raise ValueError("文章地址不属于西美要闻详情")
-            list_date = self._parse_date(item.get(config["date_field"]) or "")
-            key = (category, url)
-            if key in self._seen:
-                stats["duplicates"] += 1
-                # 重复的分页项可能意味着接口翻页偏移，不能据此确认已完整采集。
-                raise ValueError("同一栏目分页出现重复文章，请重新核对列表完整性")
-            self._seen.add(key)
-            if ((self.start_date is not None and list_date < self.start_date)
+            url = self._resolve_link(url, category)
+            date_value = item.get(config["date_field"])
+            list_date = self._parse_date(date_value) if date_value else None
+            if list_date is None and not config.get("list_date_optional"):
+                raise ValueError("文章列表项缺少发布日期")
+            if list_date is not None and ((self.start_date is not None and list_date < self.start_date)
                     or (self.end_date is not None and list_date > self.end_date)):
                 stats["outside_range"] += 1
                 return
-            if external:
-                # 栏目中有直接指向新华网的历史链接，仅记录跳过，不能扩大站点采集范围。
-                stats["skipped"] += 1
-                self.summary["skipped_links"].append({
-                    "category": category, "url": url, "date": list_date.isoformat(),
-                    "title": item.get("title") or "", "reason": "栏目链接指向外部网站，未采集站外正文",
-                })
+            key = (category, url)
+            if key in self._seen:
+                stats["duplicates"] += 1
+                # 印象新大存在同一微信文章的重复上架项，保留列表总量但只归档一份。
                 return
+            self._seen.add(key)
             stats["matched"] += 1
+            if self.dry_run and list_date is None:
+                stats["date_pending"] += 1
             self.discovered_articles.append({
                 "category": category, "classification": config["classification"],
-                "url": url, "date": list_date.isoformat(), "title": item.get("title") or "",
+                "url": url, "date": list_date.isoformat() if list_date else None,
+                "requires_detail_date": list_date is None, "title": item.get("title") or "",
                 "article_data": item,
             })
             if self.dry_run:
                 return
             from SqlClient import Cs
-            if Cs.check_url_exists(url, category=category):
+            existing = Cs.get_successful_record(url, category)
+            if existing is not None:
+                # 印象新大没有列表日期，已有记录也必须按其真实发布时间核验年度。
+                published = self._parse_date(existing.get("published_date"))
+                if ((self.start_date is not None and published < self.start_date)
+                        or (self.end_date is not None and published > self.end_date)):
+                    stats["outside_range"] += 1
+                    return
+                self._check_running()
+                self._report_successful_record(existing, url, category)
                 stats["existing"] += 1
                 return
             self._check_running()
             from CollectDetail import Cl
             result = Cl.Collect_dea(
                 url, category, list_title=item.get("title"),
-                list_date=list_date.isoformat(), article_data=item,
+                list_date=list_date.isoformat() if list_date else None, article_data=item,
                 start_date=self.start_date.isoformat() if self.start_date is not None else None,
                 end_date=self.end_date.isoformat() if self.end_date is not None else None,
             )
-            if not isinstance(result, dict) or result.get("success") is False:
+            if not isinstance(result, dict):
                 raise ValueError("详情或附件采集、数据库入库未成功")
+            if result.get("success") is not True:
+                raise ValueError(result.get("reason") or "详情或附件采集、数据库入库未成功")
             if result.get("skipped"):
                 stats["skipped"] += 1
             else:
+                self._check_running()
+                self._report_successful_record(result.get("article_record"), url, category)
                 stats["collected"] += 1
         except InterruptedError:
             raise
@@ -280,6 +306,27 @@ class NewsCollector:
         if self.stop_event is not None and self.stop_event.is_set():
             raise InterruptedError("服务已接到停止信号，采集任务保持未完成")
 
+    def _report_successful_record(self, record, url, category):
+        """仅登记已确认的采集表主键，跨栏目独立并兼容旧版主网址清单。"""
+        if not isinstance(record, dict):
+            raise ValueError("采集结果缺少成功入库的记录身份")
+        news_id = record.get("id")
+        if (not isinstance(news_id, int) or isinstance(news_id, bool) or news_id <= 0
+                or record.get("url") != url or record.get("category") != category):
+            raise ValueError("成功记录的主键、网址或栏目与本次采集不一致")
+        identity = (category, url)
+        if news_id in self._reported_records:
+            if self._reported_records[news_id] != identity:
+                raise ValueError("不同栏目或网址错误复用了同一采集记录主键")
+            return
+        if identity in self._reported_records.values():
+            raise ValueError("同一栏目网址出现多个不同的采集记录主键")
+        self._reported_records[news_id] = identity
+        self.summary["article_records"].append({"id": news_id, "url": url, "category": category})
+        if url not in self._reported_urls:
+            self._reported_urls.add(url)
+            self.summary["article_urls"].append(url)
+
     def _failure(self, category, reason, page=None, url=None, page_failure=False):
         """汇总失败原因，供补采和任务完成判断使用。"""
         stats = self.summary["categories"][category]
@@ -289,17 +336,34 @@ class NewsCollector:
         })
 
     def _resolve_link(self, link, category=None):
-        """规范站内文章地址，校验来源并去掉片段。"""
+        """核对文章来源；微信去除跟踪参数，其他外媒保留原始协议和查询。"""
         base = config_manager.get_base_domain(category)
         if not base:
             raise ValueError(f"未配置栏目网站：{category}")
         absolute = urlsplit(urljoin(base + "/", link.strip()))
         expected = urlsplit(base)
-        if absolute.scheme not in ("http", "https") or absolute.hostname != expected.hostname:
+        config = config_manager.get_category_config(category)
+        allowed_hosts = (expected.hostname, "mp.weixin.qq.com", *config["external_hosts"])
+        if absolute.scheme not in ("http", "https") or absolute.hostname not in allowed_hosts:
             raise ValueError(f"文章地址不属于目标网站：{link}")
         if absolute.port not in (None, 80, 443) or absolute.username or absolute.password:
             raise ValueError(f"文章地址包含非标准端口或身份信息：{link}")
         path = re.sub(r"/{2,}", "/", absolute.path)
+        if absolute.hostname == "mp.weixin.qq.com":
+            if not re.fullmatch(r"/s(?:/[A-Za-z0-9_-]+)?", path):
+                raise ValueError("微信地址不是有效文章路径")
+            tracking = {"token", "lang", "scene", "from", "isappinstalled", "clicktime", "enterid",
+                        "ascene", "wx_header", "fontgear"}
+            parameters = sorted((key, value) for key, value in parse_qsl(absolute.query, keep_blank_values=True)
+                                if key not in tracking)
+            if path == "/s" and not any(key == "__biz" and value for key, value in parameters):
+                raise ValueError("微信文章地址缺少公众号身份")
+            return urlunsplit(("https", "mp.weixin.qq.com", path, urlencode(parameters), ""))
+        if absolute.hostname in config["external_hosts"]:
+            # 外媒查询可能参与签名，片段也可能承载单页应用的文章路由，必须完整保留。
+            return urlunsplit((absolute.scheme, absolute.netloc, absolute.path, absolute.query, absolute.fragment))
+        if not re.fullmatch(config["detail_path_pattern"], path):
+            raise ValueError("文章地址不属于当前栏目详情")
         canonical = urlunsplit(("https", expected.netloc, path, absolute.query, ""))
         patterns = config_manager.get_valid_url_patterns(category)
         if patterns and not any(canonical.startswith(pattern) for pattern in patterns):

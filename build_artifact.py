@@ -102,9 +102,80 @@ def read_configuration(path):
     return content, configuration
 
 
-def render_compose(content, version):
-    """替换公开版本，现场共享目录继续由外置配置提供。"""
-    return content.decode("utf-8").replace("__BUILD_VERSION__", version).encode("utf-8")
+def configure_release(directory, configuration_path):
+    """取得现场实际配置后生成无占位表达式的 Compose，私有配置只读挂载。"""
+    from offline_image import read_release
+
+    root = Path(directory).expanduser().resolve()
+    manifest, _artifact = read_release(root)
+    _content, configuration = read_configuration(configuration_path)
+    if any(not re.fullmatch(r"(?:NEWS_|ERMS_)[A-Z0-9_]+|TZ", name) for name in configuration):
+        raise ValueError("现场配置包含非采集服务参数")
+    for name in ("NEWS_DB_HOST", "NEWS_DB_USER", "NEWS_DB_PASSWORD", "NEWS_DB_NAME", "NEWS_HTTP_HOST"):
+        value = configuration.get(name)
+        if (not isinstance(value, str) or not value.strip()
+                or re.fullmatch(r"__[A-Z0-9_]+__", value) or "${" in value):
+            raise ValueError("必须填写已核实的现场配置：" + name)
+    for name in ("NEWS_DB_PORT", "NEWS_HTTP_PORT"):
+        value = configuration.get(name)
+        if isinstance(value, bool) or not re.fullmatch(r"\d+", str(value)) or not 1 <= int(value) <= 65535:
+            raise ValueError("必须填写已核实的现场端口：" + name)
+    for name in ("NEWS_HOST_DATA_DIR", "NEWS_DATA_DIR"):
+        if "${" in configuration[name] or re.search(r"__[A-Z0-9_]+__", configuration[name]):
+            raise ValueError("归档目录不得包含待替换表达式：" + name)
+    if configuration.get("NEWS_SITE_ID", "xju") != "xju":
+        raise ValueError("当前制品仅适用于新疆大学，NEWS_SITE_ID 必须为 xju")
+    user = str(int(configuration.get("NEWS_RUN_UID", 10001)))
+    group = str(int(configuration.get("NEWS_RUN_GID", 10001)))
+    # 通用镜像的持久状态目录由固定账户创建，修改运行账户需重新核验目录权限。
+    if (user, group) != ("10001", "10001"):
+        raise ValueError("当前通用镜像必须使用已核验的运行账户 10001:10001")
+    paths = [root / name for name in ("docker-compose.yml", "docker-compose.build.yml", ".env", "news.json")]
+    if any(path.exists() for path in paths):
+        raise ValueError("现场配置已存在，请先备份并核对并发修改，禁止直接覆盖")
+    for name, value in (("NEWS_VERSION", manifest["version"]),
+                        ("NEWS_ARTIFACT_SHA256", manifest["artifact_sha256"]),
+                        ("NEWS_SOURCE_SHA256", manifest["source_sha256"])):
+        if name in configuration and configuration[name] != value:
+            raise ValueError("现场配置中的制品身份不一致：" + name)
+        configuration[name] = value
+    configuration.update(NEWS_SITE_ID="xju", NEWS_STATE_DIR="/var/lib/news/state")
+    compose = {
+        "services": {"news": {
+            "image": "news-runtime:" + manifest["version"], "platform": "linux/amd64",
+            "container_name": "news-" + manifest["version"], "user": user + ":" + group,
+            "working_dir": configuration["NEWS_DATA_DIR"], "network_mode": "host",
+            "restart": "unless-stopped", "init": False,
+            "environment": {"NEWS_CONFIG_FILE": "/app/config/news.json"},
+            "volumes": [
+                {"type": "bind", "source": "./news.json", "target": "/app/config/news.json", "read_only": True},
+                {"type": "bind", "source": configuration["NEWS_HOST_DATA_DIR"], "target": configuration["NEWS_DATA_DIR"]},
+                {"type": "volume", "source": "news_state", "target": "/var/lib/news/state"},
+            ],
+            "read_only": True, "tmpfs": ["/tmp:rw,nosuid,nodev,size=1g,mode=1777"],
+            "shm_size": "1gb", "cap_drop": ["ALL"],
+            "security_opt": ["no-new-privileges:true"], "stop_grace_period": "2m",
+            "logging": {"driver": "json-file", "options": {"max-size": "20m", "max-file": "5"}},
+        }}, "volumes": {"news_state": {}},
+    }
+    build_compose = {"services": {"news": {"build": {
+        "context": "./dockerfile/news", "dockerfile": "Dockerfile",
+        "args": {name: manifest[field] for name, field in (
+            ("NEWS_VERSION", "version"), ("NEWS_ARTIFACT_SHA256", "artifact_sha256"),
+            ("NEWS_SOURCE_SHA256", "source_sha256"))},
+    }}}}
+    # JSON 属于 YAML 1.2 的合法子集，直接保存可避免额外序列化依赖及插值。
+    for path, value in ((paths[0], compose), (paths[1], build_compose), (paths[3], configuration)):
+        with path.open("x", encoding="utf-8", newline="\n") as output:
+            json.dump(value, output, ensure_ascii=False, indent=2)
+            output.write("\n")
+        if path.name == "news.json":
+            path.chmod(0o600)
+    with paths[2].open("x", encoding="utf-8", newline="\n") as output:
+        for name in ("NEWS_VERSION", "NEWS_ARTIFACT_SHA256", "NEWS_SOURCE_SHA256"):
+            output.write(name + "=" + configuration[name] + "\n")
+    paths[2].chmod(0o600)
+    return {"directory": str(root), "version": manifest["version"], "configuration": "news.json"}
 
 
 def main():
@@ -112,23 +183,43 @@ def main():
     if hasattr(os.sys.stdout, "reconfigure"):
         os.sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="构建正式程序制品和 Docker 构建目录")
-    parser.add_argument("--version", required=True, help="目标版本，例如 1.0.0；实际版本追加源码身份")
+    parser.add_argument("--version", help="目标版本，例如 1.0.0；实际版本追加源码身份")
     parser.add_argument("--output", default="dist", help="交付目录的父路径，默认为 dist")
+    parser.add_argument("--configure-release", help="为已交付版本生成现场实际 Compose 配置，不构建镜像")
+    parser.add_argument("--configuration", help="已核实的私有现场 JSON 配置，禁止使用占位值")
     arguments = parser.parse_args()
+    if arguments.configure_release:
+        if not arguments.configuration or arguments.version:
+            parser.error("现场配置生成必须提供 --configuration，且不能同时指定 --version")
+        result = configure_release(arguments.configure_release, arguments.configuration)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    if arguments.configuration or not arguments.version:
+        parser.error("构建必须指定 --version；--configuration 仅用于 --configure-release")
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[a-zA-Z0-9][a-zA-Z0-9.-]*)?", arguments.version):
         parser.error("版本必须使用 1.0.0 或 1.0.0-名称 格式")
 
     root = Path(__file__).resolve().parent
     delivery_tools = {"build_artifact.py", "offline_image.py"}
-    sources = sorted(path for path in root.glob("*.py") if path.name not in delivery_tools)
-    if not sources or not (root / "MY.py").is_file():
-        raise SystemExit("未找到正式入口 MY.py，不能构建制品")
+    source_names = (
+        "MY.py", "NewsApp.py", "ConfigManager.py", "CollectLinks.py", "CollectDetail.py",
+        "WeChatContentExtractor.py", "ExternalContentExtractor.py", "ImprovedPDFGenerator.py",
+        "SqlClient.py", "ArchiveInitializer.py",
+    )
+    sources = sorted(root / name for name in source_names)
+    if any(not path.is_file() for path in sources):
+        raise SystemExit("正式运行模块不完整，不能构建制品")
     inputs = sources + [
         root / "build_artifact.py", root / "offline_image.py", root / "requirements.txt", root / "README.md",
-        root / "docker-compose.yml", root / "docker-compose.build.yml", root / "dockerfile/news/Dockerfile",
+        root / "dockerfile/news/Dockerfile",
         root / "dockerfile/news/.dockerignore", root / "dockerfile/news/news.env.example",
+        root / "dockerfile/news/database/mysql/IKW1LN.sql",
     ]
-    # 保留仓库中的甘肃中医药大学历史迁移身份；西安美院制品不交付其他站点的自动脚本。
+    # 现场网络清单仅在本地提供时随包交付，公共源码构建不依赖现场资料。
+    network_access = root / "NETWORK-ACCESS.txt"
+    if network_access.is_file():
+        inputs.append(network_access)
+    # 只交付本次已授权的 SQL 文件，不执行脚本，不包含其他现场历史迁移或占位 Compose。
     snapshot = {path.relative_to(root).as_posix(): path.read_bytes() for path in inputs}
     for source in sources:
         compile(snapshot[source.name], source.name, "exec")
@@ -157,6 +248,7 @@ def main():
         "python_minimum": "3.12",
         "entrypoint": "MY.py",
         "external_configuration": True,
+        "deployment_configuration_required": True,
         "sources": {source.name: sha256(snapshot[source.name]) for source in sources},
         "build_inputs": {name: sha256(data) for name, data in sorted(snapshot.items())},
     }
@@ -204,12 +296,14 @@ def main():
         for name in ("Dockerfile", ".dockerignore"):
             (module_directory / name).write_bytes(snapshot[f"dockerfile/news/{name}"])
         (module_directory / "requirements.txt").write_bytes(snapshot["requirements.txt"])
-        compose = render_compose(snapshot["docker-compose.yml"], version)
-        (temporary / "docker-compose.yml").write_bytes(compose)
-        (temporary / "docker-compose.build.yml").write_bytes(snapshot["docker-compose.build.yml"])
         for name in delivery_tools:
             (temporary / name).write_bytes(snapshot[name])
         (temporary / "README.md").write_bytes(snapshot["README.md"])
+        if "NETWORK-ACCESS.txt" in snapshot:
+            (temporary / "NETWORK-ACCESS.txt").write_bytes(snapshot["NETWORK-ACCESS.txt"])
+        database_path = "dockerfile/news/database/mysql/IKW1LN.sql"
+        (temporary / database_path).parent.mkdir(parents=True, exist_ok=True)
+        (temporary / database_path).write_bytes(snapshot[database_path])
         example = snapshot["dockerfile/news/news.env.example"].decode("utf-8")
         example = example.replace("__BUILD_VERSION__", version)
         example = example.replace("__ARTIFACT_SHA256__", artifact_hash)
