@@ -1,24 +1,33 @@
+# 新疆大学已交付版本，宿主机网络监听8000；更新镜像须使用新构建的版本与校验值。
+# 现场配置只读挂载，IPv4地址优先配置与业务配置统一放在模块目录。
+version: '3.8'
 services:
   news:
-    # 联网准备时替换正式版本；共享目录读取现场 .env。
-    image: news-runtime:__BUILD_VERSION__
+    image: news-runtime:1.0.1-xju-g2a86ce6db692-dirty-b331a277dc7f
     platform: linux/amd64
-    container_name: news-__BUILD_VERSION__
-    user: ${NEWS_RUN_UID:-10001}:${NEWS_RUN_GID:-10001}
-    # PDF 日志与临时工作文件使用共享目录，兼容只读根文件系统。
-    working_dir: ${NEWS_DATA_DIR:?请先填写容器归档目录}
+    container_name: news-1.0.1-xju-g2a86ce6db692-dirty-b331a277dc7f
+    user: '10001:10001'
+    working_dir: /archive-file/upload/news
     network_mode: host
     restart: unless-stopped
-    init: true
-    # 业务程序由镜像提供，现场配置只读挂载，采集时间由电子档案任务控制。
+    init: false
+    environment:
+      NEWS_CONFIG_FILE: /app/config/news.json
+      NEWS_HTTP_HOST: 0.0.0.0
+      NEWS_HTTP_PORT: '8000'
+      NEWS_FORCE_IPV4: 'true'
     volumes:
       - type: bind
-        source: ./.env
-        target: /app/config/news.env
+        source: ./dockerfile/news/news.json
+        target: /app/config/news.json
         read_only: true
       - type: bind
-        source: ${NEWS_HOST_DATA_DIR:?请先填写宿主机归档目录}
-        target: ${NEWS_DATA_DIR:?请先填写容器归档目录}
+        source: ./dockerfile/news/gai.conf
+        target: /etc/gai.conf
+        read_only: true
+      - type: bind
+        source: /archive-file/upload/news
+        target: /archive-file/upload/news
       - type: volume
         source: news_state
         target: /var/lib/news/state
@@ -35,8 +44,14 @@ services:
       driver: json-file
       options:
         max-size: 20m
-        max-file: "5"
-
+        max-file: '5'
+    build:
+      context: ./dockerfile/news
+      dockerfile: Dockerfile
+      args:
+        NEWS_VERSION: 1.0.1-xju-g2a86ce6db692-dirty-b331a277dc7f
+        NEWS_ARTIFACT_SHA256: 7f34420d997f47df82b015d61d9ebc93ff1ccfb457d6581fcd9ccf86a530448b
+        NEWS_SOURCE_SHA256: b331a277dc7fc99e4dd559d2995171672eae964b30efc4aded823333f9ba4601
 volumes:
-  # 使用项目级持久卷，镜像升级或容器重建时保留任务记录。
   news_state:
+    name: xju-news-state

@@ -14,6 +14,8 @@ from lxml import etree
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from ConfigManager import configure_http_network
+
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +24,7 @@ class WeChatContentExtractor:
     """复用 HTTP 连接；验证页、失效文章和缺失日期均明确失败。"""
 
     def __init__(self, session=None):
+        configure_http_network()
         self.session = session or requests.Session()
         if session is None:
             self.session.verify = os.getenv("NEWS_VERIFY_TLS", "true").lower() not in ("false", "0", "no")

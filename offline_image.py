@@ -338,6 +338,8 @@ def verify(root, loaded=False):
                 "dockerfile/news/" + manifest["artifact_filename"], "offline_image.py", "build_artifact.py"}
     if manifest.get("external_configuration"):
         required.add(".env.example")
+    if "dockerfile/news/gai.conf" in manifest["build_inputs"]:
+        required.add("dockerfile/news/gai.conf")
     if not required.issubset(listed):
         raise ValueError("SHA256SUMS 缺少必要交付文件")
     if loaded:
@@ -395,6 +397,8 @@ def copy_release(source, target, manifest):
              "dockerfile/news/" + manifest["artifact_filename"]]
     if "NETWORK-ACCESS.txt" in manifest["build_inputs"]:
         names.append("NETWORK-ACCESS.txt")
+    if "dockerfile/news/gai.conf" in manifest["build_inputs"]:
+        names.append("dockerfile/news/gai.conf")
     if not manifest.get("deployment_configuration_required"):
         names += ["docker-compose.yml", "docker-compose.build.yml"]
     if manifest.get("embedded_configuration"):

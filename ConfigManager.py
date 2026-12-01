@@ -2,7 +2,35 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 from typing import Any, Dict, List, Optional
+
+from urllib3.util import connection as http_connection
+
+
+# 重载配置模块时仍保留首次导入的原始实现，避免把 IPv4 补丁误当成默认实现。
+if "_native_address_family" not in globals():
+    _native_address_family = http_connection.allowed_gai_family
+
+
+def _force_ipv4(environment):
+    """缺省按新疆大学现场要求使用 IPv4，错误配置不得静默回退。"""
+    value = str(environment.get("NEWS_FORCE_IPV4", "true")).strip().lower()
+    if value not in ("true", "1", "yes", "false", "0", "no"):
+        raise RuntimeError("NEWS_FORCE_IPV4 必须为明确的布尔值")
+    return value in ("true", "1", "yes")
+
+
+def _ipv4_address_family():
+    """仅限制 urllib3 的 HTTP 连接，不改写数据库使用的全局域名解析。"""
+    return socket.AF_INET
+
+
+def configure_http_network(environment=None):
+    """在线程及连接池建立前统一限定 Requests 的 TCP 地址族，保留域名和 TLS 校验。"""
+    enabled = _force_ipv4(os.environ if environment is None else environment)
+    http_connection.allowed_gai_family = _ipv4_address_family if enabled else _native_address_family
+    return enabled
 
 
 # 仅允许五个栏目真实出现的外部文章来源，其他域名必须先核实再配置。
@@ -59,6 +87,7 @@ def load_image_configuration(file_path=None, environment=None):
     if not path.exists():
         if explicit:
             raise RuntimeError("指定的镜像配置文件不存在")
+        configure_http_network(target)
         return False
     try:
         if not path.is_file() or path.stat().st_size > 1024 * 1024:
@@ -127,9 +156,13 @@ def load_image_configuration(file_path=None, environment=None):
             else:
                 value = re.sub(r"\s+#.*$", "", value).rstrip()
             values[name] = value_text(name, value)
+    # 网络开关也必须先完成校验，避免错误配置留下部分环境变量。
+    effective = {**values, **target}
+    _force_ipv4(effective)
     # 所有参数校验完成后一次写入，不能留下只加载了一半的现场配置。
     for name, value in values.items():
         target.setdefault(name, value)
+    configure_http_network(target)
     return True
 
 
@@ -227,4 +260,5 @@ class ConfigManager:
         return self.get_special_handling(category_name).get("multiple_base_urls", False)
 
 
+configure_http_network()
 config_manager = ConfigManager()

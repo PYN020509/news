@@ -108,6 +108,8 @@ def configure_release(directory, configuration_path):
 
     root = Path(directory).expanduser().resolve()
     manifest, _artifact = read_release(root)
+    if "dockerfile/news/gai.conf" not in manifest["build_inputs"]:
+        raise ValueError("交付包缺少已核验的 IPv4 配置，请使用包含 gai.conf 的新制品")
     _content, configuration = read_configuration(configuration_path)
     if any(not re.fullmatch(r"(?:NEWS_|ERMS_)[A-Z0-9_]+|TZ", name) for name in configuration):
         raise ValueError("现场配置包含非采集服务参数")
@@ -125,13 +127,15 @@ def configure_release(directory, configuration_path):
             raise ValueError("归档目录不得包含待替换表达式：" + name)
     if configuration.get("NEWS_SITE_ID", "xju") != "xju":
         raise ValueError("当前制品仅适用于新疆大学，NEWS_SITE_ID 必须为 xju")
+    if str(configuration.get("NEWS_FORCE_IPV4", "true")).strip().lower() not in ("true", "1", "yes"):
+        raise ValueError("新疆大学现场 HTTP 采集必须启用 NEWS_FORCE_IPV4")
     user = str(int(configuration.get("NEWS_RUN_UID", 10001)))
     group = str(int(configuration.get("NEWS_RUN_GID", 10001)))
     # 通用镜像的持久状态目录由固定账户创建，修改运行账户需重新核验目录权限。
     if (user, group) != ("10001", "10001"):
         raise ValueError("当前通用镜像必须使用已核验的运行账户 10001:10001")
-    paths = [root / name for name in ("docker-compose.yml", "docker-compose.build.yml", ".env", "news.json")]
-    if any(path.exists() for path in paths):
+    paths = [root / name for name in ("docker-compose.yml", "docker-compose.build.yml", ".env", "dockerfile/news/news.json")]
+    if any(path.exists() for path in paths) or (root / "news.json").exists():
         raise ValueError("现场配置已存在，请先备份并核对并发修改，禁止直接覆盖")
     for name, value in (("NEWS_VERSION", manifest["version"]),
                         ("NEWS_ARTIFACT_SHA256", manifest["artifact_sha256"]),
@@ -139,16 +143,17 @@ def configure_release(directory, configuration_path):
         if name in configuration and configuration[name] != value:
             raise ValueError("现场配置中的制品身份不一致：" + name)
         configuration[name] = value
-    configuration.update(NEWS_SITE_ID="xju", NEWS_STATE_DIR="/var/lib/news/state")
+    configuration.update(NEWS_SITE_ID="xju", NEWS_STATE_DIR="/var/lib/news/state", NEWS_FORCE_IPV4=True)
     compose = {
         "services": {"news": {
             "image": "news-runtime:" + manifest["version"], "platform": "linux/amd64",
             "container_name": "news-" + manifest["version"], "user": user + ":" + group,
             "working_dir": configuration["NEWS_DATA_DIR"], "network_mode": "host",
             "restart": "unless-stopped", "init": False,
-            "environment": {"NEWS_CONFIG_FILE": "/app/config/news.json"},
+            "environment": {"NEWS_CONFIG_FILE": "/app/config/news.json", "NEWS_FORCE_IPV4": "true"},
             "volumes": [
-                {"type": "bind", "source": "./news.json", "target": "/app/config/news.json", "read_only": True},
+                {"type": "bind", "source": "./dockerfile/news/news.json", "target": "/app/config/news.json", "read_only": True},
+                {"type": "bind", "source": "./dockerfile/news/gai.conf", "target": "/etc/gai.conf", "read_only": True},
                 {"type": "bind", "source": configuration["NEWS_HOST_DATA_DIR"], "target": configuration["NEWS_DATA_DIR"]},
                 {"type": "volume", "source": "news_state", "target": "/var/lib/news/state"},
             ],
@@ -175,7 +180,7 @@ def configure_release(directory, configuration_path):
         for name in ("NEWS_VERSION", "NEWS_ARTIFACT_SHA256", "NEWS_SOURCE_SHA256"):
             output.write(name + "=" + configuration[name] + "\n")
     paths[2].chmod(0o600)
-    return {"directory": str(root), "version": manifest["version"], "configuration": "news.json"}
+    return {"directory": str(root), "version": manifest["version"], "configuration": "dockerfile/news/news.json"}
 
 
 def main():
@@ -213,6 +218,7 @@ def main():
         root / "build_artifact.py", root / "offline_image.py", root / "requirements.txt", root / "README.md",
         root / "dockerfile/news/Dockerfile",
         root / "dockerfile/news/.dockerignore", root / "dockerfile/news/news.env.example",
+        root / "dockerfile/news/gai.conf",
         root / "dockerfile/news/database/mysql/IKW1LN.sql",
     ]
     # 现场网络清单仅在本地提供时随包交付，公共源码构建不依赖现场资料。
@@ -293,7 +299,7 @@ def main():
         if completed != version:
             raise SystemExit("制品可执行版本校验失败")
 
-        for name in ("Dockerfile", ".dockerignore"):
+        for name in ("Dockerfile", ".dockerignore", "gai.conf"):
             (module_directory / name).write_bytes(snapshot[f"dockerfile/news/{name}"])
         (module_directory / "requirements.txt").write_bytes(snapshot["requirements.txt"])
         for name in delivery_tools:
