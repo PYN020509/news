@@ -14,8 +14,8 @@ import requests
 from ConfigManager import config_manager
 
 
-ACCESS_TEMPLATE_NAME = "xju_新疆大学新闻中心"
-ARCHIVE_DESCRIPTION = "新疆大学新大头条、校园经纬、通知公告、媒体新大、印象新大五栏目文章归档"
+ACCESS_TEMPLATE_NAME = "imu_内蒙古大学新闻中心"
+ARCHIVE_DESCRIPTION = "内蒙古大学内大要闻、学术科研、媒体内大三栏目文章归档"
 
 
 class ArchiveInitializationError(RuntimeError):

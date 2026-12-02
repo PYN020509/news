@@ -1,4 +1,4 @@
--- 新疆大学新闻按栏目及原始网址分别归档，执行前备份 news_spider。
+-- 内蒙古大学新闻按栏目及原始网址分别归档，执行前备份 news_spider。
 -- 作者：PYN。适用档案管理端 MySQL；不接入 Liquibase，不改写历史迁移。
 USE `archive-5.0.1`;
 
@@ -40,18 +40,16 @@ BEGIN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '既有栏目短码字段结构不匹配，已停止迁移';
     END IF;
 
-    -- 仅给五栏目既有记录回填新短码，原文、分类号及归档回写编号保持原值。
+    -- 仅给三栏目既有记录回填新短码，原文、分类号及归档回写编号保持原值。
     UPDATE news_spider
        SET category_key = CASE JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(dict_), dict_, '{}'), '$."所属栏目"'))
-           WHEN '新大头条' THEN 'xdtt'
-           WHEN '校园经纬' THEN 'xyjw'
-           WHEN '通知公告' THEN 'tzgg'
-           WHEN '媒体新大' THEN 'mtxd'
-           WHEN '印象新大' THEN 'yxxd'
+           WHEN '内大要闻' THEN 'ndyw'
+           WHEN '学术科研' THEN 'xsky'
+           WHEN '媒体内大' THEN 'mtnd'
            ELSE '' END
      WHERE category_key = ''
        AND JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(dict_), dict_, '{}'), '$."所属栏目"'))
-           IN ('新大头条', '校园经纬', '通知公告', '媒体新大', '印象新大');
+           IN ('内大要闻', '学术科研', '媒体内大');
 
     SELECT COUNT(*) INTO index_count
       FROM information_schema.STATISTICS

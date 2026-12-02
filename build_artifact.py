@@ -125,10 +125,10 @@ def configure_release(directory, configuration_path):
     for name in ("NEWS_HOST_DATA_DIR", "NEWS_DATA_DIR"):
         if "${" in configuration[name] or re.search(r"__[A-Z0-9_]+__", configuration[name]):
             raise ValueError("归档目录不得包含待替换表达式：" + name)
-    if configuration.get("NEWS_SITE_ID", "xju") != "xju":
-        raise ValueError("当前制品仅适用于新疆大学，NEWS_SITE_ID 必须为 xju")
+    if configuration.get("NEWS_SITE_ID", "imu") != "imu":
+        raise ValueError("当前制品仅适用于内蒙古大学，NEWS_SITE_ID 必须为 imu")
     if str(configuration.get("NEWS_FORCE_IPV4", "true")).strip().lower() not in ("true", "1", "yes"):
-        raise ValueError("新疆大学现场 HTTP 采集必须启用 NEWS_FORCE_IPV4")
+        raise ValueError("内蒙古大学现场 HTTP 采集必须启用 NEWS_FORCE_IPV4")
     user = str(int(configuration.get("NEWS_RUN_UID", 10001)))
     group = str(int(configuration.get("NEWS_RUN_GID", 10001)))
     # 通用镜像的持久状态目录由固定账户创建，修改运行账户需重新核验目录权限。
@@ -143,7 +143,7 @@ def configure_release(directory, configuration_path):
         if name in configuration and configuration[name] != value:
             raise ValueError("现场配置中的制品身份不一致：" + name)
         configuration[name] = value
-    configuration.update(NEWS_SITE_ID="xju", NEWS_STATE_DIR="/var/lib/news/state", NEWS_FORCE_IPV4=True)
+    configuration.update(NEWS_SITE_ID="imu", NEWS_STATE_DIR="/var/lib/news/state", NEWS_FORCE_IPV4=True)
     compose = {
         "services": {"news": {
             "image": "news-runtime:" + manifest["version"], "platform": "linux/amd64",

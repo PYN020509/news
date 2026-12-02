@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 class NewsCollector:
-    """遍历新疆大学新闻中心列表，按发布时间采集站内和微信文章。"""
+    """遍历内蒙古大学三个新闻栏目，按发布时间采集站内、微信及外媒文章。"""
 
     def __init__(self, start_date=None, end_date=None, dry_run=False, stop_event=None):
         self.start_date = self._parse_date(start_date) if start_date is not None else None
@@ -37,8 +37,8 @@ class NewsCollector:
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
         self.session.headers.update({
-            "User-Agent": "XJU-ArchiveCollector/1.0", "Accept": "text/html,application/xhtml+xml",
-            "Referer": "https://www.xju.edu.cn/xwzx/xdtt.htm",
+            "User-Agent": "IMU-ArchiveCollector/1.0", "Accept": "text/html,application/xhtml+xml",
+            "Referer": "https://news.imu.edu.cn/xwyl/ndyw.htm",
         })
         self.base_urls = config_manager.get_active_categories()
         self.discovered_articles = []
@@ -139,22 +139,32 @@ class NewsCollector:
         pagination = html.xpath(config["pagination_xpath"])
         if len(pagination) != 1:
             raise ValueError("列表缺少唯一分页栏")
-        total_text = "".join(pagination[0].xpath(".//span[@class='p_t']//text()"))
-        match = re.fullmatch(r"\s*共\s*(\d+)\s*条\s*", total_text) if total_text else None
-        if total_text and not match:
-            raise ValueError("列表总条数格式不正确")
-        total = int(match.group(1)) if match else None
         page_size = config["items_per_page"]
-        current = "".join(pagination[0].xpath(".//span[@class='p_no_d']//text()")).strip()
-        page_labels = pagination[0].xpath(".//span[@class='p_no']/a/text()") + [current]
-        if any(not value.strip().isdigit() for value in page_labels):
-            raise ValueError("列表页码格式不正确")
-        pages = max(map(int, page_labels))
+        if config.get("pagination_style") == "classic":
+            info = "".join(pagination[0].itertext())
+            match = re.search(r"共\s*(\d+)\s*条\s+(\d+)\s*/\s*(\d+)", info)
+            if not match:
+                raise ValueError("列表总条数或页码格式不正确")
+            total, current_page, pages = (int(value) for value in match.groups())
+            current = str(current_page)
+            next_links = pagination[0].xpath(".//a[normalize-space(text())='下页']/@href")
+        else:
+            total_text = "".join(pagination[0].xpath(".//span[@class='p_t']//text()"))
+            match = re.fullmatch(r"\s*共\s*(\d+)\s*条\s*", total_text) if total_text else None
+            if total_text and not match:
+                raise ValueError("列表总条数格式不正确")
+            total = int(match.group(1)) if match else None
+            current = "".join(pagination[0].xpath(".//span[@class='p_no_d']//text()")).strip()
+            page_labels = pagination[0].xpath(".//span[@class='p_no']/a/text()") + [current]
+            if any(not value.strip().isdigit() for value in page_labels):
+                raise ValueError("列表页码格式不正确")
+            pages = max(map(int, page_labels))
+            next_links = pagination[0].xpath(
+                ".//span[contains(concat(' ',normalize-space(@class),' '),' p_next ')]/a/@href")
         if current != str(page) or not 1 <= page <= pages:
             raise ValueError(f"请求第 {page} 页却返回第 {current or '未知'} 页")
         if total is not None and max((total + page_size - 1) // page_size, 1) != pages:
             raise ValueError("列表显示的总页数与总条数不一致")
-        next_links = pagination[0].xpath(".//span[contains(concat(' ',normalize-space(@class),' '),' p_next ')]/a/@href")
         if page < pages:
             expected_next = config["page_url_template"].format(index=pages - page)
             if len(next_links) != 1 or urljoin(url, next_links[0]) != expected_next:
@@ -168,9 +178,8 @@ class NewsCollector:
             date_nodes = anchor.xpath(config["list_date_xpath"])
             published = None
             if date_nodes:
-                year_month = "".join(date_nodes[0].xpath("./text()")).strip()
-                day = "".join(date_nodes[0].xpath("./span/text()")).strip()
-                match = re.fullmatch(r"(\d{4})/(\d{1,2})/(\d{1,2})", year_month + "/" + day)
+                date_text = "".join(date_nodes[0].itertext()).strip()
+                match = re.fullmatch(r"(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?", date_text)
                 if match:
                     published = date(*(int(value) for value in match.groups()))
             if not href.strip() or not title or (published is None and not config.get("list_date_optional")):
@@ -250,7 +259,7 @@ class NewsCollector:
             key = (category, url)
             if key in self._seen:
                 stats["duplicates"] += 1
-                # 印象新大存在同一微信文章的重复上架项，保留列表总量但只归档一份。
+                # 同一栏目可能出现同一微信文章的重复上架项，保留列表总量但只归档一份。
                 return
             self._seen.add(key)
             stats["matched"] += 1
@@ -267,7 +276,7 @@ class NewsCollector:
             from SqlClient import Cs
             existing = Cs.get_successful_record(url, category)
             if existing is not None:
-                # 印象新大没有列表日期，已有记录也必须按其真实发布时间核验年度。
+                # 已有记录也必须按其真实发布时间核验年度。
                 published = self._parse_date(existing.get("published_date"))
                 if ((self.start_date is not None and published < self.start_date)
                         or (self.end_date is not None and published > self.end_date)):

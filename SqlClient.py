@@ -54,7 +54,7 @@ class Cs:
         missing = required - columns
         if missing:
             raise RuntimeError("news_spider 缺少字段：" + "、".join(sorted(missing))
-                               + "；请先完成新疆大学分栏目去重的正式数据库迁移")
+                               + "；请先完成内蒙古大学分栏目去重的正式数据库迁移")
         indexes = {}
         for row in Cs._select("SHOW INDEX FROM news_spider"):
             if not row[1]:

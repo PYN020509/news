@@ -25,7 +25,7 @@ import SqlClient
 
 logger = logging.getLogger(__name__)
 session = requests.Session()
-session.headers.update({"User-Agent": "XJU-ArchiveCollector/1.0", "Accept": "*/*"})
+session.headers.update({"User-Agent": "IMU-ArchiveCollector/1.0", "Accept": "*/*"})
 session.verify = os.getenv("NEWS_VERIFY_TLS", "true").lower() not in ("false", "0", "no")
 adapter = HTTPAdapter(max_retries=Retry(
     total=3, backoff_factor=1, status_forcelist=[429, 500, 502, 503, 504], allowed_methods=["GET"],
@@ -57,7 +57,7 @@ def _publication_date(value):
 
 
 class Cl:
-    """读取新疆大学及其栏目直链公众号，全部资源完成后才入库。"""
+    """读取内蒙古大学及其栏目直链公众号、外媒文章，全部资源完成后才入库。"""
 
     @staticmethod
     def _request_article(url, config):
@@ -76,7 +76,7 @@ class Cl:
         if (parsed.scheme != "https" or parsed.netloc != expected.netloc
                 or not re.fullmatch(r"/info/\d+/\d+\.htm", parsed.path)
                 or (prefixes and not any(url.startswith(prefix) for prefix in prefixes))):
-            raise ValueError("详情地址不属于配置的新疆大学栏目")
+            raise ValueError("详情地址不属于配置的内蒙古大学栏目")
         response = safe_get(url, headers={"Referer": config["base_url"]})
         try:
             if 300 <= response.status_code < 400:
@@ -97,10 +97,11 @@ class Cl:
         title = "".join(titles[0].itertext()).strip()
         if not title:
             raise ValueError("文章标题为空")
-        article = {"id": Path(urlsplit(url).path).stem, "title": title, "source_kind": "xju"}
+        article = {"id": Path(urlsplit(url).path).stem, "title": title, "source_kind": "imu"}
         fields = {"信息日期": config["date_field"], "发布日期": config["date_field"],
                   "作者": "author", "来源": "source", "编辑": "editor"}
-        for node in html.xpath(config["metadata_xpath"]):
+        metadata_xpath = config.get("metadata_xpath")
+        for node in (html.xpath(metadata_xpath) if metadata_xpath else []):
             value = "".join(node.itertext()).strip()
             match = re.match(r"^(信息日期|发布日期|作者|来源|编辑)\s*[：:]\s*(.*)$", value, re.S)
             if match:
@@ -109,12 +110,19 @@ class Cl:
                 if field in article:
                     raise ValueError("详情元信息重复：" + name)
                 article[field] = value.strip()
-        article[config["date_field"]] = _publication_date(article.get(config["date_field"])).isoformat()
+        if article.get(config["date_field"]):
+            article[config["date_field"]] = _publication_date(article[config["date_field"]]).isoformat()
+        elif not config.get("detail_date_optional"):
+            raise ValueError("详情缺少发布日期")
         bodies = []
         for xpath in config["content_xpath"]:
             bodies = html.xpath(xpath)
             if bodies:
                 break
+        # 部分历史页面重复嵌套同名容器，只保留最外层正文，避免误判为多篇正文。
+        if len(bodies) > 1:
+            bodies = [node for node in bodies
+                      if not any(other is not node and other in node.iterancestors() for other in bodies)]
         if len(bodies) != 1:
             raise ValueError("详情缺少唯一新闻正文")
         article["content_html"] = etree.tostring(bodies[0], encoding="unicode", method="html")
@@ -140,9 +148,23 @@ class Cl:
             if frame.get("video_src"):
                 video = etree.Element("video", src=frame.get("video_src"), controls="controls")
                 frame.getparent().replace(frame, video)
+            elif frame.get("data-mpvid") or "video_player_tmpl" in (frame.get("data-src") or ""):
+                # 微信公众号视频无法直接导出 MP4，保留封面和原始播放入口，正文仍可离线阅读。
+                wrapper = etree.Element("div", attrib={"class": "wechat-video-link"})
+                cover = frame.get("data-cover")
+                if cover:
+                    etree.SubElement(wrapper, "img", src=html_text.unescape(unquote(cover)), alt="视频封面")
+                link = etree.SubElement(wrapper, "a", href=frame.get("data-src") or "#")
+                link.text = "微信视频"
+                frame.getparent().replace(frame, wrapper)
             elif not (frame.get("src") or frame.get("data-src")) and not "".join(frame.itertext()).strip():
                 # 新华网纠错区包含无内容、无地址的布局框，不属于新闻媒体资源。
                 frame.getparent().remove(frame)
+        for node in html.xpath("//*[@video_src]"):
+            video = etree.Element("video", src=node.get("video_src"), controls="controls")
+            if node.get("poster"):
+                video.set("poster", node.get("poster"))
+            node.getparent().replace(node, video)
         if html.xpath("//iframe|//embed|//object|//mpvoice|//qqmusic|//mp-video|//mpvideo"):
             raise ValueError("正文含尚不支持离线归档的嵌入媒体，需补充直链后重试")
         for node in html.xpath("//script|//noscript|//link|//base|//meta"):
@@ -164,10 +186,13 @@ class Cl:
             article = Cl._request_article(url, config)
             original_value = article.get(config["date_field"])
             original_published = _publication_date(original_value) if original_value else None
-            if article.get("source_kind") == "xju" and list_date and original_published != _publication_date(list_date):
+            if (article.get("source_kind") == "imu" and list_date and original_published is not None
+                    and original_published != _publication_date(list_date)):
                 raise ValueError("站内列表与详情的发布日期不一致，需重新扫描")
             # 有列表日期时沿用学校的栏目上架日期，原文发表日期另行保留。
-            published = _publication_date(list_date) if list_date else _publication_date(original_value)
+            published = _publication_date(list_date) if list_date else original_published
+            if published is None:
+                raise ValueError("文章发布日期缺失，列表和详情均未提供")
             first = _publication_date(start_date) if start_date else None
             last = _publication_date(end_date) if end_date else None
             if (first and published < first) or (last and published > last):
@@ -179,12 +204,16 @@ class Cl:
             html = Cl._prepare_body(source_html)
             attachments = Cl._attachment_items(article.get("attachments"))
             text = "\n".join(part.strip() for part in html.xpath("//body//text()")
-                             if part.strip() and not part.getparent().tag.lower() == "style")
+                             if part.strip() and not (
+                                 isinstance(part.getparent().tag, str)
+                                 and part.getparent().tag.lower() == "style"))
             if not text and not attachments and not html.xpath("//img|//video|//audio|//*[local-name()='image']"):
                 raise ValueError("文章正文及附件均为空")
+            # 目录名使用 17 位北京时间戳（精确到毫秒，纯数字），避免长哈希目录。
+            directory_stamp = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d%H%M%S%f")[:17]
             article_dir = (Path(os.getenv("NEWS_DATA_DIR", "/var/lib/news/data"))
-                           / os.getenv("NEWS_SITE_ID", "xju") / category / str(published.year)
-                           / hashlib.sha256(url.encode("utf-8")).hexdigest())
+                           / os.getenv("NEWS_SITE_ID", "imu") / category / str(published.year)
+                           / directory_stamp)
             article_dir.mkdir(parents=True, exist_ok=True)
             assets = []
             resource_page = article.get("resolved_url") or url
@@ -230,14 +259,18 @@ class Cl:
             logger.exception("文章详情采集失败：%s %s", category, url)
             return {"success": False, "reason": str(exc)}
 
+    # 学校自建媒体服务器使用非标准端口，仅按“主机+端口”精确放行。
+    EXTRA_ASSET_PORTS = {("rmt.imu.edu.cn", 40069)}
+
     @staticmethod
     def _asset_url(value, page_url):
-        """只归档新疆大学及微信已知资源域，禁止扩大为任意站点下载。"""
+        """只归档内蒙古大学、外媒及微信已知资源域，禁止扩大为任意站点下载。"""
         parsed = urlsplit(urljoin(page_url, html_text.unescape(str(value).strip())))
-        if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username
-                or parsed.password or parsed.port not in (None, 80, 443)):
+        host = parsed.hostname.lower() if parsed.hostname else ""
+        special_port = (host, parsed.port) in Cl.EXTRA_ASSET_PORTS
+        if (parsed.scheme not in ("http", "https") or not host or parsed.username
+                or parsed.password or (parsed.port not in (None, 80, 443) and not special_port)):
             raise ValueError("不支持的资源地址")
-        host = parsed.hostname.lower()
         site_hosts = {urlsplit(config["base_domain"]).hostname
                       for config in config_manager.categories_config.values()}
         external_hosts = {item for config in config_manager.categories_config.values()
@@ -249,7 +282,9 @@ class Cl:
         if not approved:
             raise ValueError("资源域名未在当前站点允许范围内：" + host)
         scheme = "https" if host in site_hosts else parsed.scheme
-        return validate_http_url(urlunsplit((scheme, host, re.sub(r"/{2,}", "/", parsed.path), parsed.query, "")))
+        netloc = host if parsed.port in (None, 80, 443) else host + ":" + str(parsed.port)
+        canonical = urlunsplit((scheme, netloc, re.sub(r"/{2,}", "/", parsed.path), parsed.query, ""))
+        return canonical if special_port else validate_http_url(canonical)
 
     @staticmethod
     def _write_file(path, content):
@@ -327,8 +362,11 @@ class Cl:
                 raise ValueError("资源重定向次数过多")
             try:
                 content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
-                if (expect_image and not content_type.startswith("image/")
-                        and content_type not in {"application/octet-stream", "binary/octet-stream"}) or content_type in {"text/html", "application/json"}:
+                # 个别校内资源服务器不返回 Content-Type，此时以文件头校验为准。
+                if content_type in {"text/html", "application/json"} or (
+                        expect_image and content_type
+                        and not content_type.startswith("image/")
+                        and content_type not in {"application/octet-stream", "binary/octet-stream"}):
                     raise ValueError("资源下载返回了错误的内容类型：" + content_type)
                 if kind == "media" and not content_type.startswith(("video/", "audio/", "application/octet-stream")):
                     raise ValueError("媒体下载返回了错误的内容类型：" + content_type)
@@ -426,7 +464,9 @@ class Cl:
             if value:
                 image.set("src", local_image(value))
             elif not srcset:
-                raise ValueError("正文图片缺少有效资源地址")
+                # 微信等页面会留下完全无地址的占位图，删除节点而不中断整篇归档。
+                image.getparent().remove(image)
+                continue
             if srcset:
                 image.set("srcset", local_srcset(srcset))
             if image.get("orisrc"):
@@ -468,7 +508,10 @@ class Cl:
         for media in html.xpath("//video|//audio"):
             nodes = [media] + media.xpath("./source")
             if not any(node.get("src") or node.get("data-src") for node in nodes):
-                raise ValueError("正文媒体没有可下载直链")
+                # 部分站点播放器地址由脚本注入，静态页面无直链；移除空播放器但保留正文。
+                logger.warning("正文媒体没有可下载直链，已移除空媒体节点")
+                media.getparent().remove(media)
+                continue
             for node in nodes:
                 value = node.get("data-src") or node.get("src")
                 if not value:

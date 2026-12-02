@@ -1,25 +1,27 @@
-# 新疆大学已交付版本，宿主机网络监听8000；更新镜像须使用新构建的版本与校验值。
-# 现场配置只读挂载，IPv4地址优先配置与业务配置统一放在模块目录。
-version: '3.8'
+﻿# 内蒙古大学新闻归档采集服务，单机部署。
+# 现场先按 news.env.example 生成 news.env，再执行：
+#   docker-compose -f docker-compose.yml up -d
 services:
   news:
-    image: news-runtime:1.0.1-xju-g2a86ce6db692-dirty-b331a277dc7f
+    image: news-runtime:1.0.0-gf380c94fd5bf-dirty-e2ec7c2322b0
     platform: linux/amd64
-    container_name: news-1.0.1-xju-g2a86ce6db692-dirty-b331a277dc7f
+    container_name: imu-news
     user: '10001:10001'
     working_dir: /archive-file/upload/news
     network_mode: host
     restart: unless-stopped
     init: false
     environment:
-      NEWS_CONFIG_FILE: /app/config/news.json
+      NEWS_CONFIG_FILE: /app/config/news.env
       NEWS_HTTP_HOST: 0.0.0.0
-      NEWS_HTTP_PORT: '8000'
+      NEWS_HTTP_PORT: '18000'
       NEWS_FORCE_IPV4: 'true'
+      NEWS_HOST_DATA_DIR: /archive-file/upload/news
+      NEWS_DATA_DIR: /archive-file/upload/news
     volumes:
       - type: bind
-        source: ./dockerfile/news/news.json
-        target: /app/config/news.json
+        source: ./news.env
+        target: /app/config/news.env
         read_only: true
       - type: bind
         source: ./dockerfile/news/gai.conf
@@ -45,13 +47,8 @@ services:
       options:
         max-size: 20m
         max-file: '5'
-    build:
-      context: ./dockerfile/news
-      dockerfile: Dockerfile
-      args:
-        NEWS_VERSION: 1.0.1-xju-g2a86ce6db692-dirty-b331a277dc7f
-        NEWS_ARTIFACT_SHA256: 7f34420d997f47df82b015d61d9ebc93ff1ccfb457d6581fcd9ccf86a530448b
-        NEWS_SOURCE_SHA256: b331a277dc7fc99e4dd559d2995171672eae964b30efc4aded823333f9ba4601
 volumes:
   news_state:
-    name: xju-news-state
+    name: imu-news-state
+
+

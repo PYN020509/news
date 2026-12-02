@@ -14,7 +14,7 @@ if "_native_address_family" not in globals():
 
 
 def _force_ipv4(environment):
-    """缺省按新疆大学现场要求使用 IPv4，错误配置不得静默回退。"""
+    """缺省按内蒙古大学现场要求使用 IPv4，错误配置不得静默回退。"""
     value = str(environment.get("NEWS_FORCE_IPV4", "true")).strip().lower()
     if value not in ("true", "1", "yes", "false", "0", "no"):
         raise RuntimeError("NEWS_FORCE_IPV4 必须为明确的布尔值")
@@ -33,49 +33,42 @@ def configure_http_network(environment=None):
     return enabled
 
 
-# 仅允许五个栏目真实出现的外部文章来源，其他域名必须先核实再配置。
+# 仅允许三个栏目真实出现的外部文章来源，其他域名必须先核实再配置。
 EXTERNAL_ARTICLE_HOSTS = (
     "apicnrapp.cnr.cn",
     "app.gmdaily.cn",
     "app.people.cn",
-    "app2.gmdaily.cn",
-    "baijiahao.baidu.com",
-    "caijing.chinadaily.com.cn",
-    "difang.gmw.cn",
-    "dxs.moe.gov.cn",
-    "edu.cctv.com",
-    "education.news.cn",
-    "epaper.cnwomen.com.cn",
+    "article.xuexi.cn",
+    "cyy.nmgcyy.com.cn",
+    "economy.gmw.cn",
+    "epaper.gmw.cn",
     "h.xinhuaxmt.com",
-    "m.baidu.com",
+    "inews.nmgnews.com.cn",
+    "jswm.nmgnews.com.cn",
+    "m-bt.nmtv.cn",
     "m.chinanews.com",
-    "m.thepaper.cn",
-    "m.yangshipin.cn",
-    "mk.haiwainet.cn",
-    "newapp.jyb.cn",
-    "paper.jyb.cn",
-    "s.cyol.com",
-    "share.gmw.cn",
-    "site.szplus.com",
-    "slstnews.xjtvs.com.cn",
-    "sz.xju.edu.cn",
-    "tnews.xjmty.com",
-    "vip.people.com.cn",
+    "m.jyb.cn",
+    "mp.weixinbridge.com",
+    "news.cnr.cn",
+    "news.gmw.cn",
+    "news.youth.cn",
+    "nginx-qcrm.0471tv.org.cn",
+    "nm.cnr.cn",
+    "nm.people.com.cn",
+    "nmg.news.cn",
+    "szb.northnews.cn",
+    "t.m.youth.cn",
+    "topics.gmw.cn",
     "wap.peopleapp.com",
-    "world.people.com.cn",
-    "www.asianewsphoto.com",
-    "www.chinanews.com.cn",
-    "www.cssn.cn",
-    "www.news.cn",
+    "www.cfsn.cn",
+    "www.imline.cn",
+    "www.neac.gov.cn",
+    "www.nmg.chinanews.com.cn",
+    "www.nmgnews.com.cn",
+    "www.nmtv.cn",
     "www.peopleapp.com",
-    "www.spp.gov.cn",
-    "www.ts.cn",
-    "www.xj.chinanews.com.cn",
-    "www.xj.xinhuanet.com",
-    "xj.news.cn",
-    "xj.people.com.cn",
-    "xjrb.ts.cn",
-    "xm-app.xjmty.com",
+    "www.rmzxw.com.cn",
+    "www.youth.cn",
 )
 
 
@@ -167,42 +160,62 @@ def load_image_configuration(file_path=None, environment=None):
 
 
 class ConfigManager:
-    """新疆大学新闻中心五个栏目的配置及兼容访问器。"""
+    """内蒙古大学三个新闻栏目的配置及兼容访问器。"""
 
     def __init__(self):
-        base_domain = "https://www.xju.edu.cn"
+        news_domain = "https://news.imu.edu.cn"
+        main_domain = "https://www.imu.edu.cn"
         categories = (
-            ("新大头条", "xdtt", "WY11", "01", "1027"),
-            ("校园经纬", "xyjw", "WY12", "02", "1028"),
-            ("通知公告", "tzgg", "WY13", "03", "1030"),
-            ("媒体新大", "mtxd", "WY14", "04", "1031"),
-            ("印象新大", "yxxd", "WY15", "05", "1096"),
+            # 栏目名称, 短码, 分类号, 栏目编号, 列表站, 详情栏目, 分页模板, 标题 XPath
+            ("内大要闻", "ndyw", "WY11", "01", news_domain, "1003", "classic",
+             "https://news.imu.edu.cn/xwyl/ndyw.htm",
+             "https://news.imu.edu.cn/xwyl/ndyw/{index}.htm",
+             "//div[@class='page']",
+             "//form[@name='_newscontent_fromname']/h3",
+             "https://news.imu.edu.cn/info/1003/", r"/info/1003/\d+\.htm"),
+            ("学术科研", "xsky", "WY12", "02", main_domain, "1375", "pb",
+             "https://www.imu.edu.cn/xsky.htm",
+             "https://www.imu.edu.cn/xsky/{index}.htm",
+             "//div[contains(concat(' ',normalize-space(@class),' '),' pb_sys_common ')]",
+             "//h2[@id='title']",
+             "https://www.imu.edu.cn/info/1375/", r"/info/1375/\d+\.htm"),
+            ("媒体内大", "mtnd", "WY13", "03", main_domain, None, "pb",
+             "https://www.imu.edu.cn/mtnd.htm",
+             "https://www.imu.edu.cn/mtnd/{index}.htm",
+             "//div[contains(concat(' ',normalize-space(@class),' '),' pb_sys_common ')]",
+             "//h2[@id='title']",
+             "https://www.imu.edu.cn/info/", r"/info/\d+/\d+\.htm"),
         )
         self.categories_config = {}
-        for name, slug, classification, category_code, detail_channel in categories:
-            impression = slug == "yxxd"
-            list_class = "list_box_media3" if impression else "nynlist"
+        for (name, slug, classification, category_code, base_domain, detail_channel,
+             pagination_style, base_url, page_url_template, pagination_xpath,
+             title_xpath, valid_prefix, detail_pattern) in categories:
             self.categories_config[name] = {
                 "slug": slug,
-                "site_name": "新疆大学",
-                "base_url": f"{base_domain}/xwzx/{slug}.htm",
-                "page_url_template": f"{base_domain}/xwzx/{slug}/{{index}}.htm",
-                "list_xpath": f"//ul[contains(concat(' ',normalize-space(@class),' '),' {list_class} ')]/li/a",
-                "list_title_xpath": ".//h4//text() | .//h5//text()",
-                "list_date_xpath": "../div[contains(concat(' ',normalize-space(@class),' '),' time ')]",
-                "list_date_optional": impression,
-                "pagination_xpath": "//div[contains(concat(' ',normalize-space(@class),' '),' pb_sys_common ')]",
-                "title_xpath": "//div[contains(concat(' ',normalize-space(@class),' '),' arc-tit ')]/h1",
-                "metadata_xpath": "//div[contains(concat(' ',normalize-space(@class),' '),' arc-info ')]/span",
-                "content_xpath": ["//div[contains(concat(' ',normalize-space(@class),' '),' v_news_content ')]"],
+                "site_name": "内蒙古大学",
+                "base_url": base_url,
+                "page_url_template": page_url_template,
+                "pagination_style": pagination_style,
+                "pagination_xpath": pagination_xpath,
+                "list_xpath": ("//div[contains(concat(' ',normalize-space(@class),' '),' xwlist_l ')]"
+                               "/ul/li/a"),
+                "list_title_xpath": ".//text()",
+                "list_date_xpath": "../span",
+                "title_xpath": title_xpath,
+                "metadata_xpath": None,
+                "content_xpath": (["//div[@id='vsb_content']",
+                                   "//div[contains(concat(' ',normalize-space(@class),' '),' v_news_content ')]"]
+                                  if slug == "ndyw" else ["//div[@id='vsb_content']"]),
                 "date_field": "release_time",
+                "detail_date_optional": True,
                 "classification": classification,
                 "category_code": category_code,
+                "detail_channel": detail_channel,
                 "base_domain": base_domain,
-                "items_per_page": 6 if impression else 10,
+                "items_per_page": 15,
                 "is_active": True,
-                "valid_url_patterns": [f"{base_domain}/info/{detail_channel}/"],
-                "detail_path_pattern": rf"/info/{detail_channel}/\d+\.htm",
+                "valid_url_patterns": [valid_prefix],
+                "detail_path_pattern": detail_pattern,
                 "external_hosts": EXTERNAL_ARTICLE_HOSTS,
                 "special_handling": {},
             }
