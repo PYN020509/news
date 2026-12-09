@@ -284,7 +284,9 @@ class NewsCollector:
                 list_date=list_date.isoformat() if list_date else None, article_data=item,
                 start_date=self.start_date.isoformat() if self.start_date is not None else None,
                 end_date=self.end_date.isoformat() if self.end_date is not None else None,
+                stop_event=self.stop_event,
             )
+            self._check_running()
             if not isinstance(result, dict):
                 raise ValueError("详情或附件采集、数据库入库未成功")
             if result.get("success") is not True:

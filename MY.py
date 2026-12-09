@@ -10,7 +10,9 @@ import json
 import logging
 import os
 import signal
+import sys
 import threading
+import time
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -119,7 +121,115 @@ def collect_year(year, dry_run=False, stop_event=None):
     return collect("previous_year", year=year, dry_run=dry_run, stop_event=stop_event)
 
 
-def main(argv=None):
+def _supervise_application(application, shutdown_timeout=90.0, reap_timeout=5.0):
+    """由容器 PID1 监督唯一应用进程，只在监督父进程回收被收养的子进程。"""
+    watched_signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
+    previous_handlers = {number: signal.getsignal(number) for number in watched_signals}
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, watched_signals)
+    pending_signals = []
+
+    def receive_signal(number, _frame):
+        pending_signals.append(number)
+
+    def restore_signals():
+        for number, handler in previous_handlers.items():
+            signal.signal(number, handler)
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+
+    try:
+        for number in watched_signals:
+            signal.signal(number, receive_signal)
+        application_pid = os.fork()
+    except BaseException:
+        restore_signals()
+        raise
+
+    if application_pid == 0:
+        # 派生前尚未启动工作线程；独立会话只包含本应用及其未另建进程组的子进程。
+        for number, handler in previous_handlers.items():
+            signal.signal(number, handler)
+        try:
+            os.setsid()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+        # 正常退出仍交给解释器执行清理，不使用会跳过清理的 os._exit。
+        raise SystemExit(application())
+
+    def signal_application(number):
+        try:
+            os.killpg(application_pid, number)
+        except ProcessLookupError:
+            # 父进程可能先于子进程 setsid；信号在子进程解除屏蔽后生效。
+            try:
+                os.kill(application_pid, number)
+            except ProcessLookupError:
+                pass
+
+    application_status = None
+    shutdown_deadline = None
+    kill_deadline = None
+
+    def reap_children():
+        nonlocal application_status
+        for _ in range(256):
+            try:
+                child_pid, status = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                return False
+            except InterruptedError:
+                continue
+            if child_pid == 0:
+                return True
+            if child_pid == application_pid:
+                application_status = status
+        return True
+
+    def application_exit_code():
+        if application_status is None:
+            return 128 + signal.SIGKILL
+        code = os.waitstatus_to_exitcode(application_status)
+        return code if code >= 0 else 128 - code
+
+    try:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+        while True:
+            while pending_signals:
+                number = pending_signals.pop(0)
+                signal_application(number)
+                if shutdown_deadline is None:
+                    shutdown_deadline = time.monotonic() + shutdown_timeout
+            has_children = reap_children()
+            if not has_children and application_status is None:
+                raise RuntimeError("监督进程未取得应用子进程的退出状态")
+            if application_status is not None:
+                if not has_children:
+                    return application_exit_code()
+                # 应用已退出时不再等待新业务，只清理仍留在所属进程组内的子进程。
+                orphan_deadline = time.monotonic() + reap_timeout
+                if shutdown_deadline is None or orphan_deadline < shutdown_deadline:
+                    signal_application(signal.SIGTERM)
+                    shutdown_deadline = orphan_deadline
+            now = time.monotonic()
+            if shutdown_deadline is not None and now >= shutdown_deadline and kill_deadline is None:
+                logger.warning("应用进程组停止超时，强制结束本应用进程组：%s", application_pid)
+                signal_application(signal.SIGKILL)
+                kill_deadline = now + reap_timeout
+            if kill_deadline is not None and now >= kill_deadline:
+                reap_children()
+                return application_exit_code()
+            time.sleep(0.05)
+    except BaseException:
+        # 监督自身异常也只处理所属应用，不扫描或终止其它进程组。
+        signal_application(signal.SIGKILL)
+        deadline = time.monotonic() + reap_timeout
+        while reap_children() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        raise
+    finally:
+        restore_signals()
+
+
+def _run_application(argv=None):
     parser = argparse.ArgumentParser(description="新疆大学新闻中心归档采集服务")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true", help="采集后退出，未指定年度时默认采集上一年")
@@ -170,6 +280,13 @@ def main(argv=None):
     except Exception:
         logger.exception("采集服务未完成")
         return 1
+
+
+def main(argv=None):
+    """只有 Linux 容器 PID1 派生监督进程，其他调用保留原有命令行为。"""
+    if sys.platform.startswith("linux") and os.getpid() == 1:
+        return _supervise_application(lambda: _run_application(argv))
+    return _run_application(argv)
 
 
 if __name__ == "__main__":
