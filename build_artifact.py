@@ -15,6 +15,18 @@ import tempfile
 import zipfile
 
 
+CONFIGURATION_FILE = "dockerfile/news/news.json"
+CONFIGURATION_TARGET = "/app/config/news.json"
+CONFIGURATION_MOUNT = (
+    "      - type: bind",
+    "        source: ./" + CONFIGURATION_FILE,
+    "        target: " + CONFIGURATION_TARGET,
+    "        read_only: true",
+)
+IMAGE_CONFIGURATION_COMMENT = "    # 业务代码、运行账户和现场配置由镜像提供，采集时间由电子档案任务控制。"
+EXTERNAL_CONFIGURATION_COMMENT = "    # 现场配置只读挂载，采集时间由电子档案任务控制。"
+
+
 ENTRYPOINT = '''# -*- coding: utf-8 -*-
 """校验外置制品身份后启动采集程序。"""
 import hashlib
@@ -105,10 +117,24 @@ def read_configuration(path):
 def render_compose(content, version, configuration):
     """只替换公开版本和挂载路径，不把数据库密码或令牌写入 Compose。"""
     text = content.decode("utf-8").replace("__BUILD_VERSION__", version)
+    volumes = re.findall(r"(?m)^    volumes:\r?\n", text)
+    if len(volumes) != 1:
+        raise ValueError("Compose 服务的挂载配置定位失败")
+    newline = volumes[0][len("    volumes:"):]
+    text = text.replace(volumes[0], volumes[0] + newline.join(CONFIGURATION_MOUNT) + newline)
+    text = text.replace(IMAGE_CONFIGURATION_COMMENT, EXTERNAL_CONFIGURATION_COMMENT)
     for key, placeholder in (("NEWS_HOST_DATA_DIR", "__HOST_ARCHIVE_DIRECTORY__"),
                              ("NEWS_DATA_DIR", "__CONTAINER_ARCHIVE_DIRECTORY__")):
         text = text.replace(placeholder, json.dumps(configuration[key], ensure_ascii=False))
     return text.encode("utf-8")
+
+
+def runtime_settings(configuration):
+    """只提取部署所需的公开目录和运行账户。"""
+    settings = {key: configuration[key] for key in ("NEWS_HOST_DATA_DIR", "NEWS_DATA_DIR")}
+    for key in ("NEWS_RUN_UID", "NEWS_RUN_GID"):
+        settings[key] = int(configuration.get(key, 10001))
+    return settings
 
 
 def main():
@@ -118,7 +144,7 @@ def main():
     parser = argparse.ArgumentParser(description="构建正式程序制品和 Docker 构建目录")
     parser.add_argument("--version", required=True, help="目标版本，例如 1.0.0；实际版本追加源码身份")
     parser.add_argument("--output", default="dist", help="交付目录的父路径，默认为 dist")
-    parser.add_argument("--configuration", help="代码和配置内置镜像时必需的私有 JSON 文件；内容不会回显或进入源码 ZIP")
+    parser.add_argument("--configuration", required=True, help="现场私有 JSON 文件；仅引用实际挂载目录和运行账户")
     arguments = parser.parse_args()
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[a-zA-Z0-9][a-zA-Z0-9.-]*)?", arguments.version):
         parser.error("版本必须使用 1.0.0 或 1.0.0-名称 格式")
@@ -135,17 +161,12 @@ def main():
     ]
     inputs += sorted((root / "dockerfile/news/database").rglob("*.xml"))
     snapshot = {path.relative_to(root).as_posix(): path.read_bytes() for path in inputs}
-    configuration_path = None
-    configuration = None
-    if arguments.configuration:
-        configuration_path = Path(arguments.configuration).expanduser().resolve()
-        try:
-            configuration_bytes, configuration = read_configuration(configuration_path)
-        except ValueError as error:
-            parser.error(str(error))
-        snapshot["dockerfile/news/news.json"] = configuration_bytes
-    elif b"COPY news.json " in snapshot["dockerfile/news/Dockerfile"]:
-        parser.error("代码和配置内置镜像必须提供 --configuration 私有现场配置")
+    configuration_path = Path(arguments.configuration).expanduser().resolve()
+    try:
+        configuration_bytes, configuration = read_configuration(configuration_path)
+    except ValueError as error:
+        parser.error(str(error))
+    deployment_settings = runtime_settings(configuration)
     for source in sources:
         compile(snapshot[source.name], source.name, "exec")
 
@@ -159,9 +180,9 @@ def main():
     version = f"{arguments.version}-g{commit[:12]}"
     if dirty:
         version += f"-dirty-{source_hash[:12]}"
-    elif configuration is not None:
-        # 即使仓库干净，不同现场配置也必须生成不同的正式镜像标签。
-        version += f"-configured-{source_hash[:12]}"
+    # 只有公开挂载目录或运行账户变化才需要变更正式镜像身份。
+    settings_hash = sha256(json.dumps(deployment_settings, sort_keys=True).encode("utf-8"))
+    version += f"-configured-{settings_hash[:12]}"
     # Docker 标签最多 128 个字符，制品名、内部版本和容器名共用该实际版本。
     if len(version) > 120:
         parser.error("版本名称过长，不能生成一致的 Docker 标签")
@@ -177,22 +198,16 @@ def main():
         "entrypoint": "MY.py",
         "sources": {source.name: sha256(snapshot[source.name]) for source in sources},
         "build_inputs": {name: sha256(data) for name, data in sorted(snapshot.items())},
+        "deployment_settings": deployment_settings,
     }
-    if configuration is not None:
-        manifest["embedded_configuration"] = True
-        manifest["configuration_sha256"] = sha256(configuration_bytes)
     output_root = Path(arguments.output).expanduser().resolve()
     output_root.mkdir(parents=True, exist_ok=True)
     target = output_root / version
-    deployment_archive = output_root / f"news-{version}-docker.zip"
-    archive_checksum = deployment_archive.with_suffix(".zip.sha256")
-    if target.exists() or deployment_archive.exists() or archive_checksum.exists():
+    if target.exists():
         raise SystemExit(f"交付目录已存在，保留原制品不覆盖：{target}")
     temporary = Path(tempfile.mkdtemp(prefix=".news-build-", dir=output_root))
     if temporary.resolve().parent != output_root or target.resolve().parent != output_root:
         raise SystemExit("构建临时目录或发布目录超出交付目录，已停止操作")
-    temporary_archive = output_root / (temporary.name + ".zip")
-    archive_hash = None
     try:
         module_directory = temporary / "dockerfile/news"
         module_directory.mkdir(parents=True)
@@ -225,18 +240,12 @@ def main():
         for name in ("Dockerfile", ".dockerignore"):
             (module_directory / name).write_bytes(snapshot[f"dockerfile/news/{name}"])
         (module_directory / "requirements.txt").write_bytes(snapshot["requirements.txt"])
-        if configuration is not None:
-            configuration_copy = module_directory / "news.json"
-            configuration_copy.write_bytes(configuration_bytes)
-            configuration_copy.chmod(0o600)
         for name, data in snapshot.items():
             if name.startswith("dockerfile/news/database/"):
                 resource = temporary / name
                 resource.parent.mkdir(parents=True, exist_ok=True)
                 resource.write_bytes(data)
-        compose = snapshot["docker-compose.yml"]
-        if configuration is not None:
-            compose = render_compose(compose, version, configuration)
+        compose = render_compose(snapshot["docker-compose.yml"], version, deployment_settings)
         (temporary / "docker-compose.yml").write_bytes(compose)
         (temporary / "docker-compose.build.yml").write_bytes(snapshot["docker-compose.build.yml"])
         for name in delivery_tools:
@@ -256,37 +265,19 @@ def main():
             json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
             encoding="utf-8", newline="\n"
         )
+        if configuration_path.read_bytes() != configuration_bytes:
+            raise SystemExit("构建期间现场配置发生变化，请重新构建")
         for name, data in snapshot.items():
-            current = configuration_path if name == "dockerfile/news/news.json" else root / name
-            if current.read_bytes() != data:
+            if (root / name).read_bytes() != data:
                 raise SystemExit(f"构建期间源码发生变化，请重新构建：{name}")
-        if configuration is None:
-            with zipfile.ZipFile(temporary_archive, "w") as package:
-                for resource in sorted(temporary.rglob("*")):
-                    if resource.is_file():
-                        write_zip_entry(package, version + "/" + resource.relative_to(temporary).as_posix(),
-                                        resource.read_bytes())
-            with zipfile.ZipFile(temporary_archive) as package:
-                if package.testzip() is not None:
-                    raise SystemExit("部署压缩包内容校验失败")
-            archive_hash = sha256(temporary_archive.read_bytes())
         temporary.rename(target)
-        if configuration is None:
-            temporary_archive.rename(deployment_archive)
-            archive_checksum.write_text(
-                f"{archive_hash}  {deployment_archive.name}\n", encoding="ascii", newline="\n"
-            )
     except BaseException:
         if (temporary.exists() and temporary.resolve().parent == output_root
                 and temporary.name.startswith(".news-build-")):
             shutil.rmtree(temporary)
-        if temporary_archive.exists() and temporary_archive.resolve().parent == output_root:
-            temporary_archive.unlink()
         raise
     print(json.dumps({"directory": str(target), "version": version,
                       "artifact_sha256": artifact_hash, "source_sha256": source_hash,
-                      "deployment_archive": str(deployment_archive) if configuration is None else None,
-                      "deployment_archive_sha256": archive_hash,
                       "git_dirty": dirty}, ensure_ascii=False, indent=2))
 
 

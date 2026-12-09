@@ -103,7 +103,7 @@ def collect(mode, year=None, dry_run=False, stop_event=None):
         return collector.collect_news()
     except Exception as exc:
         logger.exception("采集失败：%s %s", mode, year)
-        return {"success": False, "errors": [{"reason": str(exc)}]}
+        return {"success": False, "article_urls": [], "errors": [{"reason": str(exc)}]}
     finally:
         if collector is not None:
             collector.close()

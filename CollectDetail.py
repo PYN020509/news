@@ -1,10 +1,14 @@
 import asyncio
+import base64
 import hashlib
 import json
 import logging
+import mimetypes
 import os
 import re
+from copy import deepcopy
 from datetime import date, datetime
+from html import escape
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
@@ -91,29 +95,28 @@ class Cl:
             if enclosure:
                 attachments.extend(Cl._attachment_items(enclosure, article.get("enclosure_name")))
             video_items = Cl._attachment_items(article.get("news_video") or article.get("notice_video"))
+            source_link = next((value.strip() for value in (article.get("news_link"), article.get("notice_link"))
+                                if isinstance(value, str) and value.strip().lower() not in ("", "null")), "")
+            if source_link:
+                source_link = Cl._asset_url(source_link, url)
             if html is not None:
                 for node in html.xpath("//script|//style|//noscript"):
                     node.getparent().remove(node)
                 text = "\n".join(part.strip() for part in html.xpath("//body//text()") if part.strip())
             else:
                 text = ""
-            if not text and not attachments and not video_items and not (html is not None and html.xpath("//img|//video")):
+            if not text and not attachments and not video_items and not source_link and not (
+                    html is not None and html.xpath("//img|//video")):
                 raise ValueError("文章正文及附件均为空")
             article_dir = (Path(os.environ.get("NEWS_DATA_DIR", "/var/lib/news/data"))
                            / os.environ.get("NEWS_SITE_ID", "gszy") / category / str(published.year)
                            / hashlib.sha256(url.encode("utf-8")).hexdigest())
             article_dir.mkdir(parents=True, exist_ok=True)
-            images = Cl._save_images(html, article_dir, title, category, url) if html is not None else []
+            images = Cl._save_images(html, article_dir, title, url) if html is not None else {}
             videos = Cl._save_videos(html, article_dir, title, category, url) if html is not None else []
             if video_items:
                 videos.extend(Cl._save_attachments(video_items, None, article_dir, url))
             documents = Cl._save_attachments(attachments, html, article_dir, url)
-            pdf_enabled = os.environ.get("NEWS_PDF_ENABLED", "true").lower() not in ("false", "0", "no")
-            if pdf_enabled:
-                pdf_path = Cl._generate_pdf(url, article_dir, title)
-                if not pdf_path:
-                    raise RuntimeError("PDF 生成失败，文章未标记为采集成功")
-                documents.insert(0, {title + ".pdf": pdf_path})
             payload = {
                 "网站名称": "甘肃中医药大学新闻网", "网站域名": config["base_domain"],
                 "网址": url, "所属栏目": category, "标题": title,
@@ -123,14 +126,21 @@ class Cl:
                 "作者": str(article.get("author") or ""), "编辑": str(article.get("editor") or ""),
                 "具体新闻内容": text, "摘要": text[:500], "采集人": "档案馆",
                 "采集时间": datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S"),
-                "来源链接": str(article.get("news_link") or ""),
+                "来源链接": source_link,
             }
             Cl._write_file(article_dir / "content.html", content_html.encode("utf-8"))
             Cl._write_file(article_dir / "article.json",
                            json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
             Cl._write_file(article_dir / "source.json",
                            json.dumps(article, ensure_ascii=False, indent=2).encode("utf-8"))
-            record_id = SqlClient.Cs.ins(title, url, payload, images, videos, documents, {})
+            pdf_enabled = os.environ.get("NEWS_PDF_ENABLED", "true").lower() not in ("false", "0", "no")
+            if pdf_enabled:
+                archive_html = Cl._archive_html(payload, html, images, documents + videos)
+                pdf_path = Cl._generate_pdf(archive_html, article_dir, title)
+                if not pdf_path:
+                    raise RuntimeError("PDF 生成失败，文章未标记为采集成功")
+                documents.insert(0, {title + ".pdf": pdf_path})
+            record_id = SqlClient.Cs.ins(title, url, payload, list(images.values()), videos, documents, {})
             if not record_id:
                 raise RuntimeError("新闻表入库失败")
             logger.info("文章已采集：%s %s %s", category, published, url)
@@ -170,9 +180,10 @@ class Cl:
                 raise ValueError("图片下载返回的内容类型不正确")
             if not expect_image and ("text/html" in content_type or "application/json" in content_type):
                 raise ValueError("附件下载返回了页面或错误数据")
-            if expect_image and extension == ".bin":
-                extension = {"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
-                             "image/webp": ".webp"}.get(content_type.split(";")[0], ".img")
+            if expect_image and not (mimetypes.guess_type("image" + extension)[0] or "").startswith("image/"):
+                mime = content_type.split(";", 1)[0].strip()
+                extension = {"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp"}
+                extension = extension.get(mime) or mimetypes.guess_extension(mime) or ".img"
             path = Path(save_dir) / (hashlib.sha256(resource_url.encode("utf-8")).hexdigest() + extension)
             temporary = Path(str(path) + ".part")
             size = 0
@@ -193,12 +204,16 @@ class Cl:
             response.close()
 
     @staticmethod
-    def _save_images(html, save_dir, title, category, page_url=None):
+    def _save_images(html, save_dir, title, page_url):
         """下载正文图片，任何图片失败均阻止文章入库。"""
-        urls = html.xpath("//img/@data-src|//img[not(@data-src)]/@src")
-        return [Cl._download(value, save_dir, page_url or config_manager.get_base_domain(category),
-                             title + "_" + str(index) + Path(urlsplit(value).path).suffix, True)
-                for index, value in enumerate(dict.fromkeys(urls), 1) if value.strip()]
+        urls = ((node.get("data-src") or "").strip() or (node.get("src") or "").strip()
+                for node in html.xpath("//img"))
+        sources = dict.fromkeys(Cl._asset_url(value, page_url) for value in urls if value.strip())
+        return {
+            value: Cl._download(value, save_dir, page_url,
+                                title + "_" + str(index) + Path(urlsplit(value).path).suffix, True)
+            for index, value in enumerate(sources, 1)
+        }
 
     @staticmethod
     def _save_videos(html, save_dir, title, category, page_url=None):
@@ -252,12 +267,70 @@ class Cl:
         raise ValueError("文章资源字段格式不正确")
 
     @staticmethod
-    def _generate_pdf(url, save_dir, title):
-        """延迟加载既有生成器，仅在实际采集时运行 PDF 生产流程。"""
+    def _archive_html(payload, html, images, attachments):
+        """利用原始正文结构与已保存的图片生成无外部依赖的打印内容。"""
+        sections = []
+        article_body = html.find("body") if html is not None else None
+        if article_body is not None:
+            body = deepcopy(article_body)
+            body.attrib.clear()
+            etree.strip_elements(body, "script", "style", "noscript", "iframe", "object", "embed", with_tail=False)
+            allowed = {"a", "b", "blockquote", "br", "caption", "dd", "div", "dl", "dt", "em", "figcaption",
+                       "figure", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i", "img", "li", "ol", "p", "pre",
+                       "s", "span", "strong", "sub", "sup", "table", "tbody", "td", "th", "thead", "tr", "u", "ul"}
+            unsupported = {node.tag for node in body.iterdescendants() if isinstance(node.tag, str)} - allowed
+            etree.strip_tags(body, *unsupported)
+            image_data = {}
+            for node in body.iterdescendants():
+                if not isinstance(node.tag, str):
+                    continue
+                previous = dict(node.attrib)
+                node.attrib.clear()
+                if node.tag == "img":
+                    source = (previous.get("data-src") or "").strip() or (previous.get("src") or "").strip()
+                    if source:
+                        url = Cl._asset_url(source, payload["网址"])
+                        if url not in image_data:
+                            path = Path(next(iter(images[url].values())))
+                            mime = mimetypes.guess_type(path.name)[0]
+                            if not mime or not mime.startswith("image/"):
+                                raise ValueError(f"已下载正文图片的类型无法用于 PDF：{path.suffix}")
+                            encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+                            image_data[url] = f"data:{mime};base64,{encoded}"
+                        node.set("src", image_data[url])
+                    if previous.get("alt"):
+                        node.set("alt", previous["alt"])
+                elif node.tag in ("td", "th"):
+                    for attribute in ("colspan", "rowspan"):
+                        value = previous.get(attribute, "")
+                        if re.fullmatch(r"[1-9]\d{0,2}", value):
+                            node.set(attribute, value)
+            sections.append(escape(body.text or ""))
+            sections.extend(etree.tostring(node, encoding="unicode", method="html") for node in body)
+        if payload["来源链接"]:
+            note = "来源链接" if payload["具体新闻内容"] else "此条目由新闻网发布为外部链接，以下为原始链接"
+            sections.append(f'<p>{note}：{escape(payload["来源链接"])}</p>')
+        if attachments:
+            names = "".join(f"<li>{escape(name)}</li>" for item in attachments for name in item)
+            sections.append(f"<h2>随档文件</h2><ul>{names}</ul>")
+        metadata = "　".join(escape(payload[field]) for field in ("所属栏目", "发布时间", "来源") if payload[field])
+        return (
+            '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'">'
+            '<style>body{font:12pt/1.65 "Noto Sans CJK SC",sans-serif;color:#111;overflow-wrap:anywhere}'
+            'h1{line-height:1.35}img{max-width:100%;height:auto}table{border-collapse:collapse;max-width:100%}'
+            'td,th{border:1px solid #888;padding:0.2em}pre{white-space:pre-wrap}</style></head><body>'
+            f'<h1>{escape(payload["标题"])}</h1><p>{metadata}</p><p>{escape(payload["网址"])}</p>'
+            + "".join(sections) + "</body></html>"
+        )
+
+    @staticmethod
+    def _generate_pdf(archive_html, save_dir, title):
+        """延迟加载既有生成器，只处理本次已采集的正文。"""
         try:
             from ImprovedPDFGenerator import ImprovedPDFGenerator
             generator = ImprovedPDFGenerator(output_dir=str(save_dir))
-            return asyncio.run(generator.generate_pdf(url, str(save_dir), title))
+            return asyncio.run(generator.generate_archive_pdf(archive_html, str(save_dir), title))
         except (Exception, SystemExit):
-            logger.exception("PDF 生成失败：%s", url)
+            logger.exception("PDF 生成失败：%s", title)
             return None

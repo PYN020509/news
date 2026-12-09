@@ -18,7 +18,8 @@ import tempfile
 import zipfile
 from urllib.parse import urlsplit
 
-from build_artifact import read_configuration, sha256
+from build_artifact import (CONFIGURATION_MOUNT, CONFIGURATION_TARGET, EXTERNAL_CONFIGURATION_COMMENT,
+                            IMAGE_CONFIGURATION_COMMENT, read_configuration, runtime_settings, sha256)
 
 
 PLATFORM = "linux/amd64"
@@ -97,11 +98,7 @@ def read_release(root):
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}", version):
         raise ValueError("版本不能用作安全的镜像标签")
     artifact = checked_path(root, "dockerfile/news/" + manifest["artifact_filename"])
-    configuration = None
-    if manifest.get("embedded_configuration"):
-        content, configuration = read_configuration(checked_path(root, "dockerfile/news/news.json"))
-        if sha256(content) != manifest["configuration_sha256"]:
-            raise ValueError("私有现场配置 SHA-256 与构建清单不一致")
+    configuration = manifest["deployment_settings"]
     if file_sha256(artifact) != manifest["artifact_sha256"]:
         raise ValueError("外置程序 SHA-256 与构建清单不一致")
     with zipfile.ZipFile(artifact) as package:
@@ -120,8 +117,12 @@ def read_release(root):
                     raise ValueError("制品内业务源码校验失败：" + name)
             elif name == "requirements.txt":
                 content = checked_path(root, "dockerfile/news/requirements.txt").read_bytes()
-            elif name == "docker-compose.yml" and configuration is not None:
+            elif name == "docker-compose.yml":
                 content = checked_path(root, name).read_bytes().decode("utf-8")
+                mounts = re.findall(r"(?m)^" + r"\r?\n".join(map(re.escape, CONFIGURATION_MOUNT)) + r"\r?\n", content)
+                if len(mounts) != 1:
+                    raise ValueError("生成版 Compose 缺少唯一的现场配置只读挂载")
+                content = content.replace(mounts[0], "").replace(EXTERNAL_CONFIGURATION_COMMENT, IMAGE_CONFIGURATION_COMMENT)
                 for key, field, placeholder in (("NEWS_HOST_DATA_DIR", "source", "__HOST_ARCHIVE_DIRECTORY__"),
                                                 ("NEWS_DATA_DIR", "target", "__CONTAINER_ARCHIVE_DIRECTORY__")):
                     value = json.dumps(configuration[key], ensure_ascii=False)
@@ -308,14 +309,11 @@ def verify(root, loaded=False):
         listed.add(match[2])
         if file_sha256(checked_path(root, match[2])) != match[1]:
             raise ValueError("离线交付文件校验失败：" + match[2])
-    manifest, artifact = read_release(root)
+    manifest, _ = read_release(root)
     offline = json.loads(checked_path(root, "OFFLINE-MANIFEST.json").read_text(encoding="utf-8"))
-    for name in ("version", "artifact_filename", "artifact_sha256", "source_sha256"):
+    for name in ("version", "artifact_filename", "artifact_sha256", "source_sha256", "deployment_settings"):
         if offline[name] != manifest[name]:
             raise ValueError("离线清单与构建清单不一致：" + name)
-    for name in ("embedded_configuration", "configuration_sha256"):
-        if offline.get(name) != manifest.get(name):
-            raise ValueError("离线清单与构建配置身份不一致：" + name)
     if offline["platform"] != PLATFORM or offline["image"] != "news-runtime:" + manifest["version"]:
         raise ValueError("离线清单平台或标签不一致")
     image_tar = checked_path(root, offline["image_tar"])
@@ -336,20 +334,20 @@ def verify(root, loaded=False):
     return offline
 
 
-def test_runtime(manifest, artifact):
+def test_runtime(manifest, configuration_path):
     """在断网容器中检查入口和固定依赖；不打开浏览器或访问业务数据。"""
     image_name = "news-runtime:" + manifest["version"]
     common = ["run", "--rm", "--pull", "never", "--network", "none", "--read-only",
               "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m"]
-    program = common[:]
-    if not manifest.get("embedded_configuration"):
-        program += ["--mount", "type=bind,source=" + str(artifact) + ",target=/app/news.pyz,readonly"]
+    docker(*common, "--entrypoint", "python", image_name, "-c",
+           f"from pathlib import Path; assert not Path({CONFIGURATION_TARGET!r}).exists(), '镜像中存在现场配置'")
+    program = common + ["--mount", f"type=bind,source={configuration_path},target={CONFIGURATION_TARGET},readonly"]
     for name, value in (("NEWS_VERSION", manifest["version"]),
                         ("NEWS_ARTIFACT_SHA256", manifest["artifact_sha256"]),
                         ("NEWS_SOURCE_SHA256", manifest["source_sha256"])):
         program += ["-e", name + "=" + value]
     if docker(*program, image_name, "--version") != manifest["version"]:
-        raise ValueError("镜像执行的外置制品版本不一致")
+        raise ValueError("镜像执行的制品版本不一致")
     if not docker(*program, image_name, "--help"):
         raise ValueError("镜像入口帮助检查无输出")
     docker(*common, "--entrypoint", "python", image_name, "-m", "pip", "check")
@@ -357,33 +355,28 @@ def test_runtime(manifest, artifact):
            "import pymysql,requests,lxml.etree,urllib3,playwright.sync_api,tzdata,cryptography;"
            "print('依赖导入检查通过')")
     docker(*common, "--entrypoint", "python", image_name, "-c", STATIC_RUNTIME_CHECK)
-    if manifest.get("embedded_configuration"):
-        docker(*common, "--entrypoint", "python", image_name, "-c",
-               "import hashlib,json,os;from pathlib import Path;"
-               "assert hashlib.sha256(Path('/app/news.pyz').read_bytes()).hexdigest()==os.environ['NEWS_ARTIFACT_SHA256'],"
-               "'镜像内程序制品校验失败';"
-               "assert hashlib.sha256(Path('/app/config/news.json').read_bytes()).hexdigest()==" +
-               repr(manifest["configuration_sha256"]) + ",'镜像内现场配置校验失败';"
-               "print('镜像内程序和现场配置身份校验通过')")
+    docker(*program, "--entrypoint", "python", image_name, "-c",
+           "import hashlib,os;from pathlib import Path;"
+           "assert hashlib.sha256(Path('/app/news.pyz').read_bytes()).hexdigest()==os.environ['NEWS_ARTIFACT_SHA256'],"
+           "'镜像内程序制品校验失败';"
+           f"assert Path({CONFIGURATION_TARGET!r}).is_file(),'未挂载现场配置';"
+           f"assert os.statvfs({CONFIGURATION_TARGET!r}).f_flag & os.ST_RDONLY,'现场配置挂载不是只读';"
+           "print('镜像内程序和外置现场配置校验通过')")
 
 
 def copy_release(source, target, manifest):
-    """复制内部构建审计白名单；含私有配置的目录禁止额外生成源码 ZIP。"""
+    """仅复制构建审计白名单，私有现场配置单独管理。"""
     names = ["BUILD-MANIFEST.json", "README.md", "docker-compose.yml", "docker-compose.build.yml",
              "offline_image.py", "build_artifact.py", "dockerfile/news/Dockerfile",
              "dockerfile/news/.dockerignore", "dockerfile/news/requirements.txt",
              "dockerfile/news/news.env.example", "dockerfile/news/SHA256SUMS",
              "dockerfile/news/" + manifest["artifact_filename"]]
-    if manifest.get("embedded_configuration"):
-        names.append("dockerfile/news/news.json")
     names += [name for name in manifest["build_inputs"] if name.startswith("dockerfile/news/database/")]
     for name in names:
         incoming = checked_path(source, name)
         outgoing = target / name
         outgoing.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(incoming, outgoing)
-        if name == "dockerfile/news/news.json":
-            outgoing.chmod(0o600)
 
 
 def write_shell_scripts(target, manifest):
@@ -492,27 +485,22 @@ def validate_cache_url(value, description):
     return value.rstrip("/")
 
 
-def export(root, browser_cache_url=None, python_cache_url=None, apt_cache_proxy=None):
+def export(root, configuration_path, browser_cache_url=None, python_cache_url=None, apt_cache_proxy=None):
     """联网构建后原子发布包含运行时、依赖和浏览器的 AMD64 离线交付包。"""
-    manifest, artifact = read_release(root)
-    embedded = bool(manifest.get("embedded_configuration"))
-    expected_user = None
-    configuration = None
-    if embedded:
-        _, configuration = read_configuration(checked_path(root, "dockerfile/news/news.json"))
-        expected_user = ":".join(str(int(configuration.get(key, 10001)))
-                                 for key in ("NEWS_RUN_UID", "NEWS_RUN_GID"))
+    manifest, _ = read_release(root)
+    configuration_bytes, configuration = read_configuration(configuration_path)
+    settings = runtime_settings(configuration)
+    if manifest["deployment_settings"] != settings:
+        raise ValueError("私有现场配置的挂载目录或运行账户与构建清单不一致")
+    expected_user = ":".join(str(settings[key]) for key in ("NEWS_RUN_UID", "NEWS_RUN_GID"))
     target = root.parent / (manifest["version"] + "-offline")
-    archive = root.parent / ("news-" + manifest["version"] + "-linux-amd64-offline.zip")
-    checksum = Path(str(archive) + ".sha256")
-    if any(path.exists() for path in (target, archive, checksum)):
+    if target.exists():
         raise ValueError("正式离线交付已存在，保留原文件不覆盖：" + str(target))
     image_name = "news-runtime:" + manifest["version"]
     reject_tag_collision(manifest)
     arguments = ["build", "--platform", PLATFORM, "--tag", image_name]
-    if embedded:
-        for key in ("NEWS_RUN_UID", "NEWS_RUN_GID"):
-            arguments += ["--build-arg", key + "=" + str(int(configuration.get(key, 10001)))]
+    for key in ("NEWS_RUN_UID", "NEWS_RUN_GID"):
+        arguments += ["--build-arg", key + "=" + str(settings[key])]
     if browser_cache_url:
         arguments += ["--build-arg", "PLAYWRIGHT_DOWNLOAD_HOST=" +
                       validate_cache_url(browser_cache_url, "浏览器缓存地址")]
@@ -535,11 +523,10 @@ def export(root, browser_cache_url=None, python_cache_url=None, apt_cache_proxy=
     read_release(root)
     image_id = inspect_loaded(manifest, expected_user=expected_user)
     print("正在断网校验制品入口和运行依赖。", flush=True)
-    test_runtime(manifest, artifact)
+    test_runtime(manifest, configuration_path)
+    if configuration_path.read_bytes() != configuration_bytes:
+        raise ValueError("构建期间现场配置发生变化，请重新构建")
     temporary = Path(tempfile.mkdtemp(prefix=".news-offline-", dir=str(root.parent)))
-    temporary_archive = root.parent / (temporary.name + ".zip")
-    temporary_checksum = root.parent / (temporary.name + ".sha256")
-    archive_hash = None
     try:
         copy_release(root, temporary, manifest)
         image_relative = "images/news-runtime-" + manifest["version"] + "-linux-amd64.tar"
@@ -548,17 +535,17 @@ def export(root, browser_cache_url=None, python_cache_url=None, apt_cache_proxy=
         print("正在导出经过校验的正式镜像，采集数据不会进入交付包。", flush=True)
         docker("image", "save", "--output", str(image_tar), image_name)
         metadata = inspect_image_tar(image_tar, manifest)
-        if embedded and metadata["image_user"] != expected_user:
+        if metadata["image_user"] != expected_user:
             raise ValueError("镜像归档运行账户与经授权的现场配置不一致")
-        offline = {key: manifest[key] for key in ("version", "artifact_filename", "artifact_sha256", "source_sha256")}
+        offline = {key: manifest[key] for key in (
+            "version", "artifact_filename", "artifact_sha256", "source_sha256", "deployment_settings",
+        )}
         offline.update({"platform": PLATFORM, "image": image_name, "image_id": image_id,
                         "image_tar": image_relative, "image_tar_sha256": file_sha256(image_tar),
                         "checks": ["制品内部版本及源码校验", "AMD64 镜像身份校验", "断网入口版本及帮助",
-                                   "断网 pip check", "断网依赖导入", "Chromium 文件版本、动态库和中文字体静态检查"]})
+                                   "断网 pip check", "断网依赖导入", "现场配置只读挂载",
+                                   "Chromium 文件版本、动态库和中文字体静态检查"]})
         offline.update(metadata)
-        if embedded:
-            offline["embedded_configuration"] = True
-            offline["configuration_sha256"] = manifest["configuration_sha256"]
         inspect_loaded(offline, image_id)
         write_json(temporary / "OFFLINE-MANIFEST.json", offline)
         write_shell_scripts(temporary, offline)
@@ -566,35 +553,11 @@ def export(root, browser_cache_url=None, python_cache_url=None, apt_cache_proxy=
         write_text(temporary / "SHA256SUMS", "".join(file_sha256(path) + "  " +
                    path.relative_to(temporary).as_posix() + "\n" for path in files))
         verify(temporary)
-        if not embedded:
-            # 镜像已包含压缩层，按原样存储大文件，避免离线打包重复占用大量 CPU。
-            with zipfile.ZipFile(temporary_archive, "w", allowZip64=True) as package:
-                for path in sorted(temporary.rglob("*")):
-                    if path.is_file():
-                        name = target.name + "/" + path.relative_to(temporary).as_posix()
-                        entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-                        entry.create_system = 3
-                        entry.external_attr = 0o644 << 16
-                        entry.compress_type = zipfile.ZIP_STORED if path == image_tar else zipfile.ZIP_DEFLATED
-                        with path.open("rb") as incoming, package.open(entry, "w", force_zip64=True) as outgoing:
-                            shutil.copyfileobj(incoming, outgoing, length=1024 * 1024)
-            with zipfile.ZipFile(temporary_archive) as package:
-                if package.testzip() is not None:
-                    raise ValueError("离线 ZIP 内容校验失败")
-            archive_hash = file_sha256(temporary_archive)
-            write_text(temporary_checksum, archive_hash + "  " + archive.name + "\n")
         temporary.rename(target)
-        if not embedded:
-            temporary_archive.rename(archive)
-            temporary_checksum.rename(checksum)
     finally:
         if temporary.exists() and temporary.parent == root.parent and temporary.name.startswith(".news-offline-"):
             shutil.rmtree(temporary)
-        for path in (temporary_archive, temporary_checksum):
-            if path.exists() and path.parent == root.parent:
-                path.unlink()
-    return {"directory": str(target), "archive": str(archive) if not embedded else None,
-            "archive_sha256": archive_hash, **offline}
+    return {"directory": str(target), **offline}
 
 
 def main():
@@ -609,6 +572,7 @@ def main():
         command = commands.add_parser(name, help=description)
         command.add_argument("--release", required=True, help="build 指向原交付目录；verify/load 指向离线交付目录")
         if name == "build":
+            command.add_argument("--configuration", required=True, help="断网容器校验时只读挂载的私有现场 JSON 文件")
             command.add_argument("--browser-cache-url", help="联网准备时使用已校验的官方浏览器文件本地缓存")
             command.add_argument("--python-cache-url", help="联网准备时使用已校验 SHA-256 的 Python 依赖本地缓存")
             command.add_argument("--apt-cache-proxy", help="联网准备时使用受限 APT 缓存代理，仅在镜像构建期间生效")
@@ -618,7 +582,7 @@ def main():
     root = Path(args.release).expanduser().resolve()
     try:
         if args.command == "build":
-            result = export(root, browser_cache_url=args.browser_cache_url,
+            result = export(root, Path(args.configuration).expanduser().resolve(), browser_cache_url=args.browser_cache_url,
                             python_cache_url=args.python_cache_url, apt_cache_proxy=args.apt_cache_proxy)
         else:
             result = verify(root, loaded=getattr(args, "loaded", False))

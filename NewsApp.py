@@ -118,7 +118,7 @@ class CollectionTasks:
             except Exception:
                 self.active_id = None
                 task.update(status="failed", ended_at=timestamp(), message="采集线程无法启动",
-                            result={"success": False, "errors": [{"reason": "采集线程无法启动"}]})
+                            result={"success": False, "article_urls": [], "errors": [{"reason": "采集线程无法启动"}]})
                 try:
                     self._persist()
                 except Exception:
@@ -150,7 +150,7 @@ class CollectionTasks:
             logger.exception("HTTP 采集任务失败：%s", task_id)
             status = "interrupted" if self.stop_event.is_set() else "failed"
             message = "采集未完成：" + str(exc)
-            result = {"success": False, "errors": [{"reason": str(exc)}]}
+            result = {"success": False, "article_urls": [], "errors": [{"reason": str(exc)}]}
         if status == "interrupted":
             result["success"] = False
         with self.mutex:

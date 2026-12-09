@@ -139,9 +139,13 @@ class Cs:
         )
         with database_connection() as connection:
             with connection.cursor() as cursor:
-                cursor.execute("SELECT id, is_valid_link FROM news_spider WHERE url = %s FOR UPDATE", (url,))
+                cursor.execute(
+                    "SELECT id, is_valid_link, dict_, release_time FROM news_spider WHERE url = %s FOR UPDATE",
+                    (url,),
+                )
                 existing = cursor.fetchone()
                 if existing and existing[1] is None:
+                    Cs._validate_existing_article(existing[2], existing[3], payload.get("所属栏目"), published)
                     return existing[0]
                 if existing:
                     cursor.execute(
@@ -162,16 +166,20 @@ class Cs:
             return record_id
 
     @staticmethod
-    def check_url_exists(url, category=None):
+    def _validate_existing_article(stored_payload, release_time, category, published):
+        if category and json.loads(stored_payload).get("所属栏目") != category:
+            raise RuntimeError("同一新闻网址已归属其他栏目，需人工核对栏目归档关系")
+        if published and (release_time is None or str(release_time)[:10] != published[:10]):
+            raise RuntimeError("同一新闻网址的入库日期与本次发布日期不一致，需人工核对采集范围")
+
+    @staticmethod
+    def check_url_exists(url, category=None, published=None):
         row = Cs._select(
-            "SELECT dict_ FROM news_spider WHERE url = %s AND is_valid_link IS NULL", (url,), one=True,
+            "SELECT dict_, release_time FROM news_spider WHERE url = %s AND is_valid_link IS NULL", (url,), one=True,
         )
         if not row:
             return False
-        if category:
-            payload = json.loads(row[0])
-            if payload.get("所属栏目") != category:
-                raise RuntimeError("同一新闻网址已归属其他栏目，需人工核对栏目归档关系")
+        Cs._validate_existing_article(row[0], row[1], category, published)
         return True
 
     @staticmethod

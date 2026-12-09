@@ -6,19 +6,17 @@
 """
 
 import os
+import re
 import sys
-import json
-import time
 import logging
 import asyncio
-from datetime import datetime
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Optional
 from urllib.parse import urlparse
 import hashlib
 
 try:
-    from playwright.async_api import async_playwright, Browser, Page
+    from playwright.async_api import async_playwright, Page
 except ImportError:
     print("请先安装playwright: pip install playwright")
     print("然后安装浏览器: playwright install chromium")
@@ -37,7 +35,8 @@ class ImprovedPDFGenerator:
         self.max_retries = 3
         self.headless = True
         
-        self.setup_logging()
+        # 复用采集进程的日志配置，由容器收集标准错误日志。
+        self.logger = logging.getLogger(__name__)
         
         # 网站特定配置 - 只针对微信公众号做特殊处理
         self.wechat_config = {
@@ -48,23 +47,6 @@ class ImprovedPDFGenerator:
             'image_wait_time': 45000,  # 图片加载等待时间
             'need_scroll': True  # 需要滚动加载图片
         }
-    
-    def setup_logging(self):
-        """设置日志"""
-        log_dir = Path('./logs')
-        log_dir.mkdir(exist_ok=True)
-        
-        log_file = log_dir / f'pdf_generator_{datetime.now().strftime("%Y%m%d")}.log'
-        
-        logging.basicConfig(
-            level=logging.INFO,
-            format='%(asctime)s - %(levelname)s - %(message)s',
-            handlers=[
-                logging.FileHandler(log_file, encoding='utf-8'),
-                logging.StreamHandler(sys.stdout)
-            ]
-        )
-        self.logger = logging.getLogger(__name__)
     
     def is_wechat_url(self, url: str) -> bool:
         """检查是否为微信公众号URL"""
@@ -79,6 +61,45 @@ class ImprovedPDFGenerator:
         # 使用MD5哈希生成文件名，与原先ToPDF保持一致
         title_md5 = hashlib.md5(title.encode('utf-8')).hexdigest()
         return f"{title_md5}.pdf"
+
+    async def _write_pdf(self, page, filepath, paper_format):
+        """校验生成结果后原子发布，保留已经存在的有效文件。"""
+        temporary = Path(str(filepath) + ".part")
+        try:
+            await page.pdf(
+                path=str(temporary),
+                format=paper_format,
+                print_background=True,
+                prefer_css_page_size=True,
+                margin={"top": "1cm", "right": "1cm", "bottom": "1cm", "left": "1cm"} if paper_format == "A4"
+                else {"top": "0.5cm", "right": "0.5cm", "bottom": "0.5cm", "left": "0.5cm"},
+                display_header_footer=False,
+            )
+            with temporary.open("rb") as pdf_file:
+                if pdf_file.read(5) != b"%PDF-":
+                    raise RuntimeError("生成结果不是有效 PDF 文件")
+            temporary.replace(filepath)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    async def generate_archive_pdf(self, content: str, save_path: str, title: str) -> str:
+        """仅加载已采集并嵌入本地图片的正文，不请求远程网页或资源。"""
+        filepath = Path(save_path) / self.generate_filename(title)
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=self.headless)
+            try:
+                page = await browser.new_page(java_script_enabled=False, offline=True, service_workers="block")
+                await page.route(re.compile(r"^https?://", re.IGNORECASE), lambda route: route.abort())
+                await page.set_content(content, wait_until="load", timeout=self.timeout)
+                missing_images = await page.locator("img[src]").evaluate_all(
+                    "images => images.filter(image => !image.complete || image.naturalWidth === 0).length"
+                )
+                if missing_images:
+                    raise RuntimeError(f"离线 PDF 有 {missing_images} 张正文图片无法呈现")
+                await self._write_pdf(page, filepath, "A4")
+            finally:
+                await browser.close()
+        return str(filepath)
     
     async def wait_for_images_to_load(self, page: Page, max_wait_time: int = 30000):
         """等待图片加载完成 - 从web_to_pdf_converter.py学习的核心功能"""
@@ -289,29 +310,7 @@ class ImprovedPDFGenerator:
                     # 生成PDF - 统一的PDF配置
                     self.logger.info(f"开始生成PDF: {filepath}")
 
-                    # 获取页面高度
-                    body_height = await page.evaluate('document.body.scrollHeight')
-
-                    # 统一的PDF选项（兼容原先ToPDF）
-                    await page.pdf(
-                        path=filepath + '.part',
-                        format='A2',
-                        print_background=True,
-                        prefer_css_page_size=True,
-                        margin={
-                            'top': '0.5cm',
-                            'right': '0.5cm',
-                            'bottom': '0.5cm',
-                            'left': '0.5cm'
-                        },
-                        display_header_footer=False
-                    )
-
-                    # PDF 完成后再原子替换，避免中断时覆盖此前有效文件。
-                    with open(filepath + '.part', 'rb') as pdf_file:
-                        if pdf_file.read(5) != b'%PDF-':
-                            raise RuntimeError('生成结果不是有效 PDF 文件')
-                    os.replace(filepath + '.part', filepath)
+                    await self._write_pdf(page, filepath, 'A2')
 
                     success_msg = f"{'微信公众号' if is_wechat else '标准'}PDF生成成功: {filepath}"
                     self.logger.info(success_msg)

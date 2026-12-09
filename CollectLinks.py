@@ -65,6 +65,7 @@ class NewsCollector:
             "end_date": self.end_date.isoformat() if self.end_date is not None else None,
             "dry_run": self.dry_run, "success": False, "matched": 0, "collected": 0,
             "existing": 0, "failed": 0, "page_failures": 0, "categories": {}, "errors": [],
+            "article_urls": [],
         }
         for category in self.base_urls:
             stats = {
@@ -204,8 +205,10 @@ class NewsCollector:
             if self.dry_run:
                 return
             from SqlClient import Cs
-            if Cs.check_url_exists(url, category=category):
+            if Cs.check_url_exists(url, category=category, published=list_date.isoformat()):
                 stats["existing"] += 1
+                # 重跑时将已采集的文章交给 ERMS 核验，补齐尚未完成的归档。
+                self.summary["article_urls"].append(url)
                 return
             self._check_running()
             from CollectDetail import Cl
@@ -221,6 +224,7 @@ class NewsCollector:
                 stats["skipped"] += 1
             else:
                 stats["collected"] += 1
+                self.summary["article_urls"].append(url)
         except InterruptedError:
             raise
         except Exception as exc:
