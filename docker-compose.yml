@@ -1,4 +1,4 @@
-# 新疆大学已交付版本，宿主机网络监听8000；更新镜像须使用新构建的版本与校验值。
+# 新疆大学已交付版本，宿主机网络监听5099（8000 已让给自助打印 sps-admin）；更新镜像须使用新构建的版本与校验值。
 # 现场配置只读挂载，IPv4地址优先配置与业务配置统一放在模块目录。
 version: '3.8'
 services:
@@ -14,7 +14,7 @@ services:
     environment:
       NEWS_CONFIG_FILE: /app/config/news.json
       NEWS_HTTP_HOST: 0.0.0.0
-      NEWS_HTTP_PORT: '8000'
+      NEWS_HTTP_PORT: '5099'
       NEWS_FORCE_IPV4: 'true'
     volumes:
       - type: bind
